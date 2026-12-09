@@ -1,4 +1,4 @@
-# nsp-port
+# ps2-iso-switch-port
 
 Port do GH Classic (recompilação estática do Guitar Hero II de PS2, `upstream/GHClassic`) para rodar nativo no Nintendo Switch 1 (Atmosphère), como NRO e depois NSP.
 

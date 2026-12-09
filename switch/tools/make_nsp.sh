@@ -72,7 +72,7 @@ rm -rf "$out"
 mkdir -p "$out/exefs" "$out/control" "$out/romfs"
 "$bin/elf2nso" "$build/ghclassic.elf" "$out/exefs/main"
 "$bin/npdmtool" "$root/switch/nsp/ghclassic.json" "$out/exefs/main.npdm" 2>/dev/null
-"$bin/nacptool" --create "$name" "nsp-port" "$version" "$out/control/control.nacp" --titleid=0x$title
+"$bin/nacptool" --create "$name" "ps2-iso-switch-port" "$version" "$out/control/control.nacp" --titleid=0x$title
 # The game's box art when switch/tools/get_icons.sh has made it (tools/art,
 # never committed), else libnx's default.
 icon="$root/tools/art/icon-${edition:-classic}.jpg"

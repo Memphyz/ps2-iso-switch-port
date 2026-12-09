@@ -124,7 +124,7 @@ target_link_libraries(ps2_runtime PUBLIC ps2_iop PRIVATE chdr-static)
 add_executable(ghc_probe switch/probe/main.cpp switch/src/nx_threads.cpp)
 target_link_libraries(ghc_probe PRIVATE ps2_runtime)
 target_link_options(ghc_probe PRIVATE -Wl,--wrap=pthread_create)
-nx_generate_nacp(ghc_probe.nacp NAME "GHC NX probe" AUTHOR "nsp-port" VERSION "0.0.1")
+nx_generate_nacp(ghc_probe.nacp NAME "GHC NX probe" AUTHOR "ps2-iso-switch-port" VERSION "0.0.1")
 nx_create_nro(ghc_probe NACP ghc_probe.nacp)
 
 # The game layer: upstream's sources and embedded data (switch/cmake/upstream.cmake).
@@ -314,7 +314,7 @@ target_link_options(ghclassic PRIVATE -Wl,--wrap=pthread_create -Wl,--wrap=getcw
 #   ghclassic_nsp_<game>, ghclassic_nsp_complete  the same with the discs
 #                  inside, one NSP a game (gh2, gh1, gh80s).
 set(GHC_PORT_VERSION "0.9.2")
-nx_generate_nacp(ghclassic.nacp NAME "GH Classic" AUTHOR "nsp-port" VERSION "${GHC_PORT_VERSION}")
+nx_generate_nacp(ghclassic.nacp NAME "GH Classic" AUTHOR "ps2-iso-switch-port" VERSION "${GHC_PORT_VERSION}")
 nx_create_nro(ghclassic NACP ghclassic.nacp)
 
 # Empty: make_nsp.sh looks in the Windows user's .switch/ (USERPROFILE).

@@ -1,4 +1,4 @@
-# nsp-port
+# ps2-iso-switch-port
 
 Port do [GH Classic](https://github.com/noahbaxter/GHClassic) (recompilação estática do Guitar Hero II de PS2) para rodar nativo no Nintendo Switch 1 com Atmosphère, como NRO (pelo hbmenu) ou NSP (instalado).
 
@@ -42,8 +42,8 @@ Tudo no Windows 10 ou 11. Do zero até o primeiro NRO leva cerca de 1 a 2 horas,
 
 ```powershell
 winget install --id Git.Git
-git clone --recursive https://github.com/Memphyz/nsp-port.git
-cd nsp-port
+git clone --recursive https://github.com/Memphyz/ps2-iso-switch-port.git
+cd ps2-iso-switch-port
 ```
 
 O `--recursive` traz o GH Classic e os submódulos dele (PS2Recomp, libchdr). Se já clonou sem ele: `git submodule update --init --recursive`.
@@ -91,7 +91,7 @@ Na primeira vez, o script baixa o compilador do recompilador (llvm-mingw) e mont
 
 ### 6. Configurar e compilar o NRO
 
-No shell do devkitPro, na pasta do repositório (`cd /c/caminho/nsp-port`):
+No shell do devkitPro, na pasta do repositório (`cd /c/caminho/ps2-iso-switch-port`):
 
 ```sh
 cmake -S . -B build/nx -G Ninja -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake -DCMAKE_BUILD_TYPE=Release
