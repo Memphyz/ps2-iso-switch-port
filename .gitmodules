@@ -1,0 +1,3 @@
+[submodule "upstream/GHClassic"]
+	path = upstream/GHClassic
+	url = https://github.com/noahbaxter/GHClassic.git

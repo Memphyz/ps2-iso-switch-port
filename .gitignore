@@ -1,0 +1,27 @@
+# Disc images: ISOS/ stays in the repo, empty, for the user's own discs
+ISOS/*
+!ISOS/.gitkeep
+*.iso
+*.chd
+*.cue
+*.bin
+*.img
+
+# Builds: the code generated from the disc, and the Switch packages
+build/
+*.elf
+*.nro
+*.nso
+*.nsp
+*.npdm
+*.nacp
+
+# Console keys
+*.keys
+
+# Fetched tools and art: hacBrewPack and the games' box art (switch/tools/)
+/tools/
+
+# Local only
+*.log
+.claude/settings.local.json
