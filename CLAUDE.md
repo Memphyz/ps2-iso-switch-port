@@ -1,0 +1,36 @@
+# nsp-port
+
+Port do GH Classic (recompilação estática do Guitar Hero II de PS2, `upstream/GHClassic`) para rodar nativo no Nintendo Switch 1 (Atmosphère), como NRO e depois NSP.
+
+## Regras
+
+- **Documentar enquanto porta.** A cada marco (toolchain, runtime, sondagem no console, SDL3, renderer, empacotamento), atualizar `docs/` na mesma sessão: o que foi feito, comandos exatos, ferramentas e versões, armadilhas e becos sem saída. O repositório é base para portar **vários jogos** e para estudar uma ferramenta de porte automatizada. O que é genérico vai em `docs/guia/`; o que é de um jogo vai em `docs/jogos/<jogo>/` (modelo em `docs/jogos/_modelo.md`), e a matriz em `docs/jogos/README.md` ganha a coluna do jogo. Um achado que se repete em outro jogo sobe para o guia. Ao mexer em `switch/`, manter `docs/guia/10-modulos.md` (genérico ou do jogo) em dia. Docs em português.
+- **Não editar `upstream/`.** O GHClassic é um submódulo fixo. O que o Switch precisa vai em `switch/`, com estas técnicas, nesta ordem de preferência:
+  1. header que sombreia o do upstream em `switch/src/` (vem antes no include path);
+  2. header de compatibilidade em `switch/compat/` para o que falta no newlib/libnx;
+  3. `switch/compat/prelude.h`, incluído à força em toda a camada de jogo;
+  4. só em último caso, patch em `switch/patches/`, aplicado no configure.
+- **Uso pessoal.** O código do jogo é gerado do ISO do usuário. Nunca commitar ISOs, código gerado, `.nro`/`.nsp` ou chaves (`.gitignore` cobre). Nada de distribuir builds.
+- Identificadores, arquivos e commits em inglês; texto para o usuário e docs em português.
+
+## Layout
+
+| Caminho | O que é |
+|---|---|
+| `upstream/GHClassic` | submódulo, versão fixa (v0.9.2) |
+| `switch/cmake/deps.cmake` | bibliotecas do jogo nas versões do upstream; SDL3 da branch `switch-sdl-3.4` do devkitPro |
+| `switch/cmake/upstream.cmake` | lê do `CMakeLists.txt` do upstream a lista de fontes e os dados embutidos |
+| `switch/src/` | código do Switch e headers que sombreiam os do upstream |
+| `switch/compat/` | o que falta no newlib (`execinfo.h`) e o prelúdio |
+| `switch/probe/` | NRO de sondagem da fase 0 |
+| `ISOS/` | discos do usuário (ignorado pelo git) |
+| `docs/guia/` | roteiro genérico do porte, catálogo dos módulos, base para automação |
+| `docs/jogos/` | uma ficha por jogo, modelo e matriz comparativa |
+
+## Build
+
+Veja `docs/guia/01-ambiente.md`. Resumo: devkitPro em `C:\devkitPro`; CMake e Ninja nativos do Windows (o `make` do MSYS quebra com o `C:` nos caminhos de dependência); toolchain `C:/devkitPro/cmake/Switch.cmake`.
+
+## Console de teste
+
+Switch Mariko com Atmosphère e DBI. FTP do DBI em `192.168.15.8:5000`, usado para enviar NROs para `sdmc:/switch/ghclassic/` e ler logs. NROs rodam pelo hbmenu aberto em *title takeover* (segurar R ao abrir um jogo) para ter a memória cheia.
