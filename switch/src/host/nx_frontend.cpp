@@ -393,6 +393,70 @@ namespace gh2
         size_t draws = 0;
         uint64_t droppedAtSecond = 0;
         uint32_t mhz = 0;
+
+        // Dynamic resolution: the scene drawn at a share of the picture's
+        // size, the blit to the screen scaling it up, when the GPU cannot
+        // keep up with the game's frame. Judged once a second from the
+        // [pace] numbers: down a step when the worst frame passed 90% of the
+        // game's period or the mean 75%; up a step after kCalmSeconds in a
+        // row with the worst under 55%. Each step remakes the scene's
+        // images at the new size (a wait for the GPU, once), so it moves
+        // slowly. settings.ini's render_scale is the most it goes to (100
+        // and above: the panel's own 1280x720).
+        static constexpr uint32_t kScalePercents[] = {100, 88, 78, 69, 60};
+        static constexpr uint32_t kScaleSteps = sizeof kScalePercents / sizeof kScalePercents[0];
+        static constexpr uint32_t kCalmSeconds = 4;
+        uint32_t scaleStep = 0;
+        uint32_t calmSeconds = 0;
+
+        uint32_t topScaleStep() const
+        {
+            const int setting = settings::get(settings::kRenderScale);
+            uint32_t step = 0;
+            while (step + 1u < kScaleSteps && static_cast<int>(kScalePercents[step]) > setting)
+                ++step;
+            return step;
+        }
+
+        void adaptScale(double meanMs, double worstMs)
+        {
+            if (gpuFrames == 0)
+                return;
+            const double periodMs = std::chrono::duration<double, std::milli>(s_gamePeriod).count();
+            const uint32_t top = topScaleStep();
+            uint32_t step = std::max(scaleStep, top);
+            if (worstMs > periodMs * 0.90 || meanMs > periodMs * 0.75)
+            {
+                calmSeconds = 0;
+                if (step + 1u < kScaleSteps)
+                    ++step;
+            }
+            else if (worstMs < periodMs * 0.55)
+            {
+                if (++calmSeconds >= kCalmSeconds && step > top)
+                {
+                    --step;
+                    calmSeconds = 0;
+                }
+            }
+            else
+                calmSeconds = 0;
+            if (step != scaleStep)
+            {
+                std::fprintf(stderr, "[nx] render scale %u%% (gpu mean %.1f ms, worst %.1f, game frame %.1f)\n",
+                             kScalePercents[step], meanMs, worstMs, periodMs);
+                scaleStep = step;
+            }
+        }
+
+        // The size the scene is drawn at for a picture of `rect`, even-sized.
+        void scaledSize(const Rect &rect, uint32_t &w, uint32_t &h) const
+        {
+            const uint32_t percent = kScalePercents[scaleStep];
+            w = std::max(2u, (rect.width * percent / 100u) & ~1u);
+            h = std::max(2u, (rect.height * percent / 100u) & ~1u);
+        }
+
         double recordMs = 0.0;
         double worstRecordMs = 0.0;
         double waitMs = 0.0;
@@ -637,6 +701,8 @@ namespace gh2
                          "(worst %.1f, scene worst %.1f: shadows %.1f, main %.1f, post %.1f)\n",
                          loops, newFrames, repeats, skipped, hitches, gpuFrames ? gpuMsSum / gpuFrames : 0.0,
                          gpuMsWorst, sceneGpuWorst, shadowWorst, mainWorst, postWorst);
+            if (!moviePlaying)
+                adaptScale(gpuFrames ? gpuMsSum / gpuFrames : 0.0, gpuMsWorst);
             shadowWorst = mainWorst = postWorst = 0.0;
             repeats = skipped = hitches = gpuFrames = 0;
             gpuMsSum = gpuMsWorst = sceneGpuWorst = 0.0;
@@ -782,9 +848,11 @@ namespace gh2
         else if (s.sceneReady)
         {
             const Rect rect = pictureRect(s.shown.displayAspect);
-            if (s.ensureImage(s.target, rect.width, rect.height,
+            uint32_t drawWidth = rect.width, drawHeight = rect.height;
+            s.scaledSize(rect, drawWidth, drawHeight);
+            if (s.ensureImage(s.target, drawWidth, drawHeight,
                               DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine) &&
-                s.scene.record(cmd, s.shown, s.target.image, rect.width, rect.height, s.serial + 1u))
+                s.scene.record(cmd, s.shown, s.target.image, drawWidth, drawHeight, s.serial + 1u))
             {
                 s.stamp(cmd, slotIndex, 1);
                 std::string shotName;

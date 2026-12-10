@@ -41,6 +41,74 @@ O `.chd` fica de fora: a libchdr já lê e guarda por hunk.
 
 **Armadilha:** o `realloc`, o `calloc` e o `memalign` do newlib chamam `_malloc_r` de outro objeto, ou seja, pelo wrap. Se receberem um bloco da arena, tratam-no como chunk do dlmalloc e corrompem o heap. Embrulhe os seis: `_malloc_r`, `_free_r`, `_realloc_r`, `_calloc_r`, `_memalign_r` e `_malloc_usable_size_r`.
 
+## Custo por instrução do código gerado (PS2Recomp)
+
+Depois de tirar as travadinhas de E/S e alocação, o que sobra é a thread do jogo, que fica perto de um núcleo inteiro nas cenas pesadas. Três custos fixos do runtime pesam em toda instrução ou chamada do guest. Os três se corrigem sem tocar no `upstream/`.
+
+### Acesso à memória do guest
+
+As macros `READ*`/`WRITE*` do upstream perguntam `Ps2IsSpecialAddress` antes de cada acesso. A pergunta testa KSEG2/3, BIOS, scratchpad, IO, GS e VU: umas 20 instruções e seis desvios. Só depois disso vem o acesso, ainda com máscara e checagem de limite.
+
+Todas as faixas especiais começam em `0x10000000` ou acima, ou seja, depois da RAM do EE (128 MB). Um endereço abaixo de `PS2_RAM_SIZE - tamanho` é sempre RAM comum, e é o caso de quase todo acesso do jogo.
+
+- **Correção:** o header que sombreia (`switch/shadow/ps2_runtime_macros.h`) redefine as dez macros. Primeiro uma comparação; se ela passa, `memcpy` direto. O resto segue o caminho do upstream, sem mudança.
+- **Resultado no assembly:** o acesso comum virou `cmp; b.hi; ldr`. Um `static_assert` garante a premissa sobre as faixas especiais.
+
+**Beco sem saída:** pôr `__restrict` em `rdram` e `ctx` nas funções geradas, para o GCC manter os registradores do guest em registradores do host. O tamanho do código não mudou (16 bytes numa função de 8 KB): o GCC não aproveita a informação através das lambdas das macros. Não vale reescrever 12 mil arquivos por isso.
+
+### Contabilidade do EE em lotes
+
+Cada chamada entre funções do guest cobra 8 ciclos, e cada desvio para trás cobra 32, via `EeScheduler::accountCycles`. Cada cobrança, por menor que seja:
+- avança os 4 timers do EE (`PS2Memory::advanceEeTimers`): uma busca num `unordered_map` (GIF_STAT) e, por timer ativo, duas divisões de 64 bits;
+- roda o IOP por esses ciclos (`IopSubsystem::runEeCycles`): a rodada inteira de agendamento dele (filas de DMA e callbacks, timers, lista de prontos) para 1 a 4 ciclos do IOP.
+
+Isso acontece centenas de milhares de vezes por quadro.
+
+**Correção:** `switch/src/nx_ee_fast.cpp`, por wraps. Os dois recebem os ciclos em lotes de `GHC_EE_BATCH_CYCLES` (1024 ciclos, 3,5 µs do EE). O total de ciclos é o mesmo. As interrupções dos timers e o progresso do IOP chegam até um lote depois. O que poderia notar a diferença continua exato:
+- leitura ou escrita do guest nos registradores dos timers (`0x10000000`–`0x10001FFF`) atualiza os timers antes;
+- a espera do agendador pelo próximo timer desconta os ciclos retidos;
+- o reset dos timers descarta os ciclos retidos.
+
+`-DGHC_EE_BATCH_CYCLES=1` devolve o comportamento do upstream, para comparar.
+
+**Risco conhecido:** se o EE bloquear esperando o IOP exatamente quando faltam menos de 1024 ciclos para o IOP concluir, a conclusão fica para o próximo prazo do agendador (no máximo um vblank). O upstream já tem essa granularidade; o lote só desloca a fronteira.
+
+### Despacho de chamadas
+
+`dispatchGuestBranch` (toda `jal`/`jalr`) passa por `hasFunction` e `lookupFunction` fora de linha. `lookupFunction` ainda grava o pc num histórico `thread_local`, que só serve à mensagem de erro; com `-mtp=soft`, isso custa uma chamada para obter o ponteiro da thread.
+
+**Correção:** o wrap faz o caminho de chamada inline, passo a passo igual ao do upstream: checkpoint, chamada, as mesmas regras de retorno. Saltos, retornos e funções ausentes continuam no caminho do upstream.
+
+## GPU
+
+### Teto de quadros
+
+O padrão do upstream é `frame_rate_cap = 60`. Uma instalação sem `settings.ini` (a pasta de uma edição nova, por exemplo) rodava a 60. Isso dobra o trabalho da thread do jogo e da GPU.
+
+`nx_startup.cpp` agora escreve um `settings.ini` inicial com `frame_rate_cap = 30`. Numa edição, ele copia o da pasta compartilhada, se existir. O upstream completa as outras linhas com o template dele.
+
+### Resolução dinâmica
+
+O frontend desenha a cena numa fração do tamanho da imagem, e o blit linear para a tela faz o aumento. A decisão é tomada uma vez por segundo, com os números do `[pace]`:
+- **desce um degrau** (100, 88, 78, 69, 60%) quando o pior quadro de GPU passou de 90% do período do jogo, ou a média passou de 75%;
+- **sobe um degrau** depois de 4 s seguidos com o pior quadro abaixo de 55%.
+
+Cada troca refaz as imagens da cena no tamanho novo, o que custa uma espera pela GPU uma vez. Por isso a troca é lenta. O `render_scale` do `settings.ini` é o máximo. O log mostra `[nx] render scale N%`.
+
+### Clocks reaplicados
+
+Esse foi o maior problema encontrado. Os clocks que o app pede no início não ficam: ir ao menu HOME, entrar em espera, colocar ou tirar do dock, tudo isso põe os clocks nos valores do modo (no dock, CPU 1020 e GPU 768 MHz), e eles **ficam lá até o app pedir de novo**. No GH, 74% do tempo de música de uma sessão rodou a 1020 MHz depois de uma ida ao HOME.
+
+**Correção:** `nx_keep_clocks` (em `nx_startup.cpp`) confere os três clocks e reaplica o que caiu, só com o app em foco (no HOME, os clocks são do sistema). É chamada:
+- por um hook do applet (`appletHook`), quando o app volta ao foco, ao sair da espera e na troca de modo;
+- a cada 5 s pela thread do `[diag]`, como reserva.
+
+O `[diag]` mostra `clocks raised again: N`.
+
+**Como ver no log:** o `[diag]` a cada 5 s traz `clocks cpu N gpu N mem N MHz`. Qualquer valor abaixo do pedido no início, com o jogo em foco, é esse problema. `cpu 1020 gpu 307 mem 1331` é o próprio menu HOME.
+
+**Cuidado:** um sys-clk instalado aplica os próprios perfis por título e pode brigar com o app.
+
 ### Ritmo de quadros
 
 - Se o jogo conta o tempo pelos ciclos do console original, um vblank mais longo produz menos quadros do **mesmo** jogo. Isso permite cravar 30 fps sem acelerar nem desacelerar a jogabilidade.

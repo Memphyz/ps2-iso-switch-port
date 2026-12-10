@@ -179,6 +179,7 @@ set(GHC_SWITCH_SOURCES
     switch/src/nx_diag.cpp
     switch/src/nx_disc_cache.cpp
     switch/src/nx_malloc.cpp
+    switch/src/nx_ee_fast.cpp
     switch/src/nx_edition.cpp
     switch/src/host/nx_loading.cpp
     switch/src/nx_backtrace.cpp
@@ -305,6 +306,20 @@ target_link_options(ghclassic PRIVATE -Wl,--wrap=pthread_create -Wl,--wrap=getcw
     -Wl,--wrap=_malloc_r -Wl,--wrap=_free_r -Wl,--wrap=_realloc_r -Wl,--wrap=_calloc_r -Wl,--wrap=_memalign_r
     -Wl,--wrap=_malloc_usable_size_r
     -Wl,--wrap=main -Wl,--wrap=_ZN3gh24save8lastGameB5cxx11Ev)
+# The EE's bookkeeping in batches, and guest calls without the runtime's
+# detour (switch/src/nx_ee_fast.cpp, docs/guia/09-desempenho.md).
+set(GHC_EE_BATCH_CYCLES 1024 CACHE STRING
+    "EE cycles the timers and the IOP take at a time (1: upstream's, each charge as it comes)")
+set_source_files_properties(switch/src/nx_ee_fast.cpp PROPERTIES
+    COMPILE_DEFINITIONS "NX_EE_BATCH_CYCLES=${GHC_EE_BATCH_CYCLES}")
+target_link_options(ghclassic PRIVATE
+    -Wl,--wrap=_ZN9PS2Memory15advanceEeTimersEm -Wl,--wrap=_ZNK9PS2Memory31cyclesUntilNextEeTimerInterruptEv
+    -Wl,--wrap=_ZN9PS2Memory13resetEeTimersEv -Wl,--wrap=_ZN4ps2x3iop12IopSubsystem11runEeCyclesEm
+    -Wl,--wrap=_ZN9PS2Memory5read8Ej -Wl,--wrap=_ZN9PS2Memory6read16Ej -Wl,--wrap=_ZN9PS2Memory6read32Ej
+    -Wl,--wrap=_ZN9PS2Memory6read64Ej -Wl,--wrap=_ZN9PS2Memory7read128Ej
+    -Wl,--wrap=_ZN9PS2Memory6write8Ejh -Wl,--wrap=_ZN9PS2Memory7write16Ejt -Wl,--wrap=_ZN9PS2Memory7write32Ejj
+    -Wl,--wrap=_ZN9PS2Memory7write64Ejm -Wl,--wrap=_ZN9PS2Memory8write128Ej11__Int64x2_t
+    -Wl,--wrap=_ZN10PS2Runtime19dispatchGuestBranchEPhP12R5900ContextjjjNS_15GuestBranchKindEPKc)
 
 # Two ways to ship the same ELF (README, "Escolha o formato"):
 #   ghclassic_nro  an NRO, opened from the hbmenu (title takeover for the

@@ -14,6 +14,7 @@
 #include "nx_disc_cache.h"
 
 extern "C" unsigned nx_malloc_arena_mb(void);
+extern "C" int nx_keep_clocks(void);
 #include "nx_threads.h"
 
 #include <switch.h>
@@ -188,6 +189,11 @@ namespace
             line += nx_disc_cache::stats();
             if (second % 5 == 0)
             {
+                if (const int raised = nx_keep_clocks())
+                {
+                    std::snprintf(part, sizeof part, " clocks raised again: %d", raised);
+                    line += part;
+                }
                 std::snprintf(part, sizeof part, " small-block arena %u MB", nx_malloc_arena_mb());
                 line += part;
                 if (clocks)

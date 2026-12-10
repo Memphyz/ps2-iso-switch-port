@@ -48,6 +48,21 @@ if(STAGE STREQUAL "vert")
         message(FATAL_ERROR "${SRC}: main was not wrapped")
     endif()
 endif()
+# The character shadow's filter at a quarter of its taps. Upstream takes the
+# 360's eight taps at each quarter turn, each the nearest of 3x3 texels: 288
+# fetches a lit pixel, most of the main pass's time on a Tegra X1 where a
+# guitarist fills the screen. Here the eight once, each counting four times
+# as much: the shadow's edge goes from 33 levels to 9, the 360's own count
+# (its comment in x360.frag). (docs/guia/09-desempenho.md)
+if(SRC MATCHES "x360\\.frag$")
+    string(REPLACE "for (int quarter = 0; quarter < 4; ++quarter)" "for (int quarter = 0; quarter < 1; ++quarter)"
+        glsl "${glsl}")
+    string(REPLACE "reached += farthest < here ? 0.03125 : 0.0;" "reached += farthest < here ? 0.125 : 0.0;"
+        glsl "${glsl}")
+    if(NOT glsl MATCHES "quarter < 1" OR NOT glsl MATCHES "here \\? 0\\.125")
+        message(FATAL_ERROR "${SRC}: the shadow filter was not cut (upstream changed it?)")
+    endif()
+endif()
 if(glsl MATCHES "gl_ClipDistance")
     message(FATAL_ERROR "${SRC}: gl_ClipDistance left after the rewrite")
 endif()

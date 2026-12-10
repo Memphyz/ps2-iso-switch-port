@@ -15,7 +15,7 @@ Hoje tudo convive em `switch/`. Ao começar o segundo jogo, o plano é mover os 
 
 | Arquivo | Classificação | O que faz | O que adaptar |
 |---|---|---|---|
-| `src/nx_startup.cpp` | genérico | `userAppInit`/`userAppExit`: romfs, edição, pasta de dados, `TMPDIR`, CPU a 1785 MHz, nxlink | o nome da pasta de dados (`/switch/ghclassic`) |
+| `src/nx_startup.cpp` | genérico | `userAppInit`/`userAppExit`: romfs, edição, pasta de dados, `TMPDIR`, clocks no máximo (reaplicados por `nx_keep_clocks`), `settings.ini` inicial do Switch (30 fps), nxlink | o nome da pasta de dados (`/switch/ghclassic`) e os padrões do jogo |
 | `src/nx_threads.cpp/.h` | genérico | `--wrap=pthread_create`: pilha mínima de 4 MB, núcleo e máscara por thread, uso de núcleo por segundo | nada |
 | `src/nx_posix.c` | genérico | `getcwd` sem `sdmc:`, `rename` que sobrescreve no FAT, `sysconf`, `pthread_detach` | nada |
 | `src/nx_paths.cpp` | genérico | `std::filesystem::absolute` que mantém `romfs:/` e `sdmc:/` | nada |
@@ -28,12 +28,13 @@ Hoje tudo convive em `switch/`. Ao começar o segundo jogo, o plano é mover os 
 | `src/nx_trace.cpp/.h` | por SDL + por recompilador | prioridade da thread de áudio, watchdog do `audren`; contagem de exceções (troca de thread do PS2Recomp) | a parte de exceções só serve ao PS2Recomp |
 | `src/nx_joystick.c` | por SDL + do jogo | path único por npad, troca A/B e X/Y; `ownsControllers` | a troca de botões é decisão do jogo; `ownsControllers` é só do GH |
 | `src/raylib_nx.cpp`, `src/raylib_codecs.c` | por recompilador | stubs do raylib que o runtime do PS2Recomp chama, decodificadores | nada, para o PS2Recomp |
-| `shadow/ps2_runtime_macros.h` | por recompilador | macros de registrador do PS2Recomp sem a falha do GCC + sse2neon | nada, para o PS2Recomp |
+| `shadow/ps2_runtime_macros.h` | por recompilador | macros de registrador do PS2Recomp sem a falha do GCC + sse2neon; leitura e escrita na RAM do guest com uma comparação só | nada, para o PS2Recomp |
+| `src/nx_ee_fast.cpp` | por recompilador | timers do EE e IOP avançados em lotes de ciclos; chamada entre funções do guest sem o desvio do runtime | `GHC_EE_BATCH_CYCLES` (1 desliga) |
 | `compat/execinfo.h`, `compat/sys/utsname.h` | genérico | o que falta no newlib | nada |
 | `compat/prelude.h` | do jogo (parte genérica) | includes e declarações forçados na camada de jogo | o conteúdo é por jogo |
 | `src/host/nx_gpu.cpp/.h` | genérico | device, fila, heaps e descritores do deko3d | nada |
 | `src/host/nx_loading.cpp/.h`, `shaders/loading.*` | genérico | tela de carregamento procedural com progresso estimado | texto, cores |
-| `src/host/nx_frontend.cpp` | do jogo (laço genérico) | implementa o `VulkanFrontend` do GH Classic: swapchain, ritmo, `[pace]`/`[hitch]`, filme, entrada, áudio | a interface muda por upstream; o laço, as fences, os timestamps e o pacing se copiam |
+| `src/host/nx_frontend.cpp` | do jogo (laço genérico) | implementa o `VulkanFrontend` do GH Classic: swapchain, ritmo, `[pace]`/`[hitch]`, resolução dinâmica, filme, entrada, áudio | a interface muda por upstream; o laço, as fences, os timestamps e o pacing se copiam |
 | `src/host/nx_scene_renderer.cpp/.h` | do jogo | o renderer do GH Classic em deko3d | reescrever por jogo |
 | `src/host/scene_renderer.h` | do jogo | header sombra que tira o Vulkan de um include do upstream | um por jogo, se preciso |
 | `src/nx_settings_watch.cpp` | do jogo | `rereadGraphics` só quando o `settings.ini` muda | o padrão (função periódica → thread que observa) se reaproveita |
@@ -44,7 +45,7 @@ Hoje tudo convive em `switch/`. Ao começar o segundo jogo, o plano é mover os 
 | Arquivo | Classificação | O que adaptar |
 |---|---|---|
 | `switch/cmake/unity.cmake` | genérico | nada |
-| `switch/cmake/dksh.cmake` | genérico (para shaders Vulkan) | nada, desde que o upstream use GLSL de Vulkan |
+| `switch/cmake/dksh.cmake` | genérico (para shaders Vulkan) + do jogo | nada, desde que o upstream use GLSL de Vulkan; o corte do filtro de sombra do `x360.frag` é do GH |
 | `switch/cmake/deps.cmake` | do jogo (SDL3 genérico) | versões das bibliotecas do upstream |
 | `switch/cmake/upstream.cmake` | do jogo (técnica genérica) | as âncoras de texto do CMake do upstream |
 | `CMakeLists.txt` | misto | fontes do runtime (por recompilador), lista de `--wrap` (genéricos + do jogo), alvos |
@@ -71,6 +72,7 @@ O `--wrap=f` faz o linker mandar toda chamada a `f` vinda de **outro** arquivo o
 | `SDL_GetJoystickPath`, `SDL_InitSubSystem`, `SDL_OpenAudioDeviceStream` | por SDL | controles e áudio |
 | `audrvVoiceAddWaveBuf`, `audrenWaitFrame` | por SDL | watchdog do áudio |
 | `__cxa_throw`, `pthread_cond_timedwait` | por recompilador | contar trocas de thread e esperas |
+| `PS2Memory::advanceEeTimers`, `cyclesUntilNextEeTimerInterrupt`, `resetEeTimers`, `read8..128`, `write8..128`; `IopSubsystem::runEeCycles`; `PS2Runtime::dispatchGuestBranch` | por recompilador | contabilidade do EE em lotes e despacho rápido ([09-desempenho.md](09-desempenho.md)) |
 | `main` | do jogo (técnica genérica) | argumentos extras (pasta de dados) |
 | `_ZN3gh2...` (`rereadGraphics`, `ownsControllers`, `lastGame`) | do jogo | funções do GH com nome mangled |
 

@@ -67,11 +67,12 @@ namespace
         PcvModuleId module;
         u32 ratesHz[6];
         u32 wasHz;
+        u32 gotHz;
     };
     Clock s_clocks[] = {
-        {PcvModuleId_CpuBus, {2397000000u, 2295000000u, 2091000000u, 1963500000u, 1785000000u, 0}, 0},
-        {PcvModuleId_GPU, {1267200000u, 1152000000u, 998400000u, 921600000u, 768000000u, 0}, 0},
-        {PcvModuleId_EMC, {2133000000u, 1862400000u, 1600000000u, 0, 0, 0}, 0},
+        {PcvModuleId_CpuBus, {2397000000u, 2295000000u, 2091000000u, 1963500000u, 1785000000u, 0}, 0, 0},
+        {PcvModuleId_GPU, {1267200000u, 1152000000u, 998400000u, 921600000u, 768000000u, 0}, 0, 0},
+        {PcvModuleId_EMC, {2133000000u, 1862400000u, 1600000000u, 0, 0, 0}, 0, 0},
     };
 
     void setClocks(bool max)
@@ -95,6 +96,7 @@ namespace
                         R_SUCCEEDED(clkrstGetClockRate(&session, &got)) && got >= rate - rate / 50)
                         break;
                 }
+                clkrstGetClockRate(&session, &clock.gotHz);
             }
             else if (clock.wasHz)
                 clkrstSetClockRate(&session, clock.wasHz);
@@ -106,31 +108,53 @@ namespace
 
 namespace
 {
-    // An edition's first run: its folder is new, and upstream would write
-    // the desktop's defaults (60 fps among them). The player's settings.ini
-    // from the shared folder, when there is one, carries over instead; after
-    // that each edition keeps its own.
+    // What the Switch starts from where upstream would take the desktop's
+    // defaults: 30 game frames a second, not 60. At 60 the game's thread
+    // and the GPU each do twice the work, and the heavy venues drop frames
+    // (gh80s.log, 2026-12-09: 28 presents a second, 33 game frames skipped).
+    // Upstream fills in every other line from its template.
+    constexpr const char *kSwitchDefaults = "[display]\nframe_rate_cap     = 30\n";
+
+    // A first run: the folder has no settings.ini, and upstream would write
+    // the desktop's defaults. An edition takes the player's settings.ini
+    // from the shared folder, when there is one; otherwise, and for the
+    // shared folder itself, the Switch's defaults. After that each keeps
+    // its own.
     void seedSettings()
     {
-        if (std::strcmp(s_dataDir, kDataDir) == 0)
-            return;
         char to[96];
         std::snprintf(to, sizeof to, "%s/settings.ini", s_dataDir);
         if (access(to, F_OK) == 0)
             return;
-        FILE *in = std::fopen("/switch/ghclassic/settings.ini", "rb");
-        if (!in)
-            return;
-        std::string text;
-        char chunk[4096];
-        for (size_t n; (n = std::fread(chunk, 1, sizeof chunk, in)) > 0;)
-            text.append(chunk, n);
-        std::fclose(in);
+        std::string text = kSwitchDefaults;
+        if (std::strcmp(s_dataDir, kDataDir) != 0)
+            if (FILE *in = std::fopen("/switch/ghclassic/settings.ini", "rb"))
+            {
+                text.clear();
+                char chunk[4096];
+                for (size_t n; (n = std::fread(chunk, 1, sizeof chunk, in)) > 0;)
+                    text.append(chunk, n);
+                std::fclose(in);
+            }
         if (FILE *out = std::fopen(to, "wb"))
         {
             std::fwrite(text.data(), 1, text.size(), out);
             std::fclose(out);
         }
+    }
+}
+
+extern "C" int nx_keep_clocks(void);
+
+namespace
+{
+    AppletHookCookie s_appletHook;
+
+    void onApplet(AppletHookType hook, void *)
+    {
+        if (hook == AppletHookType_OnFocusState || hook == AppletHookType_OnOperationMode ||
+            hook == AppletHookType_OnPerformanceMode || hook == AppletHookType_OnResume)
+            nx_keep_clocks();
     }
 }
 
@@ -147,10 +171,47 @@ extern "C" void userAppInit(void)
     chdir(s_dataDir);
     setenv("TMPDIR", kTempDir, 1);
     setClocks(true);
+    appletHook(&s_appletHook, onApplet, nullptr);
+}
+
+// The clocks set at start, set again where the system has brought one down
+// since. Going to the HOME menu, sleep, docking or undocking set the clocks
+// to the mode's own (1020 MHz CPU, 768 MHz GPU docked) and they stay there:
+// gh80s.log, 2026-12-09, ran the rest of the session at 1020 MHz after a
+// trip to the HOME menu, songs dropping to a few frames a second. Called
+// when the game is back in focus or the mode changes (an applet hook, set
+// up in userAppInit) and every 5 s besides (switch/src/nx_diag.cpp); only
+// while the game has the focus, the system's own clocks being the HOME
+// menu's. Returns how many it had to raise.
+extern "C" int nx_keep_clocks(void)
+{
+    if (appletGetFocusState() != AppletFocusState_InFocus)
+        return 0;
+    int raised = 0;
+    if (R_FAILED(clkrstInitialize()))
+        return 0;
+    for (Clock &clock : s_clocks)
+    {
+        if (clock.gotHz == 0)
+            continue;
+        ClkrstSession session;
+        if (R_FAILED(clkrstOpenSession(&session, clock.module, 3)))
+            continue;
+        u32 now = 0;
+        if (R_SUCCEEDED(clkrstGetClockRate(&session, &now)) && now < clock.gotHz - clock.gotHz / 50)
+        {
+            clkrstSetClockRate(&session, clock.gotHz);
+            ++raised;
+        }
+        clkrstCloseSession(&session);
+    }
+    clkrstExit();
+    return raised;
 }
 
 extern "C" void userAppExit(void)
 {
+    appletUnhook(&s_appletHook);
     setClocks(false);
     if (s_nxlink >= 0)
         close(s_nxlink);
