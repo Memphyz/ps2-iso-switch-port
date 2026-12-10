@@ -94,3 +94,45 @@ Sintoma: o NSP com o disco no romfs abre, fecha em menos de 1 s e volta para a t
 - **Correção:** `switch/src/nx_paths.cpp` embrulha `std::filesystem::absolute(path, error_code&)` (`--wrap=_ZNSt10filesystem8absoluteERKNS_7__cxx114pathERSt10error_code`). Um caminho com `dispositivo:` antes da primeira barra volta como está.
   - Confira com `nm` qual sobrecarga o executável usa: só a com `error_code` estava linkada.
 - **Achado junto:** quando o `main` volta cedo por erro, o frontend é destruído sem o `shutdown` do runtime. Uma `std::thread` ainda *joinable* chama `std::terminate` e esconde a mensagem de erro. Todo estado com thread precisa de `join` no destrutor, não só no `shutdown`.
+
+## Problemas achados no porte do God of War (vitaRT)
+
+Achados lendo o porte de terceiros do God of War ([jogos/god-of-war/runtime.md](../jogos/god-of-war/runtime.md)). Nenhum é do vitaRT: são do libnx, do hbloader e do FFmpeg, e valem para qualquer recompilação. Ainda não foram reproduzidos no GH Classic.
+
+### 8. Erro 2168-0001 ao sair, sem log
+- **Sintoma:** ao fechar, abortar ou numa exceção não tratada, o Atmosphère mostra o erro 2168-0001 (Instruction Abort), e nem o tratador de exceções roda.
+- **Causa:** `abort`, `exit` e `std::terminate` voltam ao hbloader, que descarrega o NRO com as outras threads ainda rodando. A próxima que acorda executa código que já não está mapeado.
+- **Correção:** `std::set_terminate`, `std::signal(SIGABRT, ...)` e `std::atexit(...)` levam a uma única saída, que:
+  1. deixa passar só a primeira thread (as outras dormem para sempre);
+  2. grava o motivo e esvazia o log;
+  3. desmonta o SD (`fsdevUnmountAll`, que grava os saves) e chama `appletUnlockExit`;
+  4. termina com `svcExitProcess()`, **sem destrutores estáticos**. O kernel libera GPU, som e serviços.
+- Com `std::exit`, os destrutores estáticos derrubavam o renderer por baixo das threads ainda vivas, e o fechamento pelo HOME travava. `appletLockExit()` no início impede o HOME de matar o processo antes de o jogo gravar.
+- O nosso `nx_backtrace.cpp` grava o motivo do `terminate`, mas não cobre `atexit` nem termina com `svcExitProcess`.
+
+### 9. `pthread_create` falha com ENOMEM depois de um tempo
+- **Causa:** no libnx, uma thread destacada que termina não devolve a pilha nem o objeto da thread. Cada tarefa curta (carregar um som, decodificar um PNG) vaza a pilha inteira. Com 4 MiB por thread, o processo fica sem memória.
+- **Correção:** um pool de threads paradas. A thread que termina espera numa `condition_variable` a próxima tarefa, e quem lança tarefa reaproveita uma parada antes de criar outra. Para trabalho em rajada (centenas de texturas ao entrar numa área), use uma fila com um número fixo de threads.
+- É a outra face do problema 5: lá o `detach` falha; aqui, quando ele "funciona", vaza.
+
+### 10. Ler arquivo direto na memória emulada derruba outra thread
+- **Sintoma:** crash raro numa thread que não estava fazendo E/S. No God of War, numa varredura da memória durante as cenas em vídeo.
+- **Causa:** o buffer de um `fsFileRead`/`fsFileWrite` vai por IPC e, enquanto a chamada dura, o kernel **tira do processo as páginas inteiras desse buffer**. Se o buffer é a RAM do console original, outra thread do jogo que toca a mesma página cai.
+- **Correção:** ler e gravar por um buffer próprio (1 MiB por thread no God of War) e copiar com `memcpy`.
+- **Para o PS2Recomp:** vale para tudo que lê arquivo para dentro da `rdram` (o cache de disco entrega por `memcpy`, mas leituras diretas do runtime para a RAM do PS2 merecem uma conferida).
+
+### 11. Bibliotecas que leem `sdmc:` como protocolo
+- O FFmpeg interpreta `sdmc:/...` como um protocolo chamado `sdmc` (como `http:`) e não abre o arquivo. Prefixe `file:`.
+- É parente do problema 7: o `std::filesystem` também não reconhece um caminho com dispositivo. Qualquer biblioteca que interpreta `esquema:` num caminho precisa desse cuidado.
+
+### 12. `pread`/`pwrite` ausentes
+O newlib do Switch não tem. Implemente com uma trava global + `lseek` (salvar, posicionar, ler, restaurar): várias threads do jogo usam o mesmo descritor.
+
+## Mais ferramentas de diagnóstico (do porte do God of War)
+
+| O quê | Como | Para quê |
+|---|---|---|
+| Tratador de exceções próprio | `__nx_exception_stack[0x8000]` (alinhado a 16), `__nx_exception_stack_size` e `__libnx_exception_handler(ThreadExceptionDump *)`, que grava um arquivo e chama `svcExitProcess` | `crash.txt` na pasta do jogo, com `error_desc`, PC e LR relativos a `main` (achar no `.map`), FAR e x0–x28. Se o FAR cai na RAM emulada, grava também o **endereço do console original** (`far − base`): diz de cara se foi um acesso fora da RAM |
+| Trace dos primeiros quadros | os 3 primeiros presents logam cada passo | mostra onde o boot para, sem log verboso permanente |
+| Vigia de travamento | uma thread a cada 2 s; com o quadro parado, lista as operações de SD pendentes (`--wrap=fsFsOpenFile` e companhia) e as pilhas de todas as threads (pausa, `svcGetThreadContext3`, frame pointers) | um congelamento vira log com quem está esperando o quê |
+| Tempo do jogo contra o relógio | soma do `dt` do jogo dividida pelo tempo real | abaixo de 1 é câmera lenta por VSync |

@@ -31,6 +31,7 @@ Regra: **o que vale para mais de um jogo vai para o guia; o que só vale para um
 | Jogo | Estado |
 |---|---|
 | [GH Classic](jogos/gh-classic/README.md) | jogável a 30 fps; NSP gerado, aguardando teste |
+| [God of War e God of War II](jogos/god-of-war/README.md) | estudo de um porte de terceiros (vitaRT); NSP planejado |
 
 Modelo para um jogo novo: [jogos/\_modelo.md](jogos/_modelo.md). Matriz comparativa: [jogos/README.md](jogos/README.md).
 

@@ -10,6 +10,8 @@ O mesmo ELF do NRO vira um título instalável. Como aplicativo, ele já tem a m
 | Tamanho | o programa (~100 MB) | o programa comprimido (~45 MB) | programa + discos (GB) |
 | Precisa de | hbmenu em title takeover | `prod.keys`, hacBrewPack, sigpatches | o mesmo, mais as imagens de disco em `ISOS/` |
 
+**Armadilha: launcher que encadeia NROs.** Um NRO pode passar a vez a outro com `envSetNextLoad(caminho, "\"caminho\"")` e sair do `main`: o hbloader carrega o próximo (é como o launcher do God of War abre cada jogo). Num NSP não há hbloader: `envHasNextLoad()` é falso e nada é carregado. Num NSP, cada jogo é um título próprio (o nosso modelo de edições), ou um seletor dentro do mesmo executável, ou um launcher que abre outro título instalado pelo program ID (`appletRequestLaunchApplication`, não testado aqui).
+
 ## Partes (`switch/tools/make_nsp.sh`)
 
 | Parte | Como sai |

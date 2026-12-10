@@ -52,6 +52,12 @@ O `-l` carrega o `/etc/profile.d/devkit-env.sh`, que define `DEVKITPRO=/opt/devk
 
 Regra geral: **um caminho `/c/...` (MSYS) que chega a um executável nativo do Windows quebra.** O GCC do devkitA64 é nativo. Prefira ferramentas que gravam caminhos sem convertê-los, como o Ninja.
 
+## Build sem CMake e em CI (visto no porte do God of War)
+
+- **Sem Makefile nem CMake:** o gow-nx compila com scripts bash que chamam `aarch64-none-elf-gcc` direto, em paralelo (`&` com um limite de jobs, ou `xargs -P`), incremental por `-nt` (objeto mais novo que a fonte e que os headers forçados). O link usa `-specs=$DEVKITPRO/libnx/switch.specs`. É uma opção quando o CMake do MSYS2 atrapalha mais do que ajuda.
+- **Ordem de bibliotecas:** o `libfreetype.a` do devkitPro depende do HarfBuzz, e o HarfBuzz do FreeType: `-lfreetype -lharfbuzz -lfreetype -lbz2 -lpng16 -lz`, ou um `--start-group`/`--end-group`. Flags do curl estático: `aarch64-none-elf-pkg-config --libs --static libcurl`.
+- **CI no GitHub Actions:** `container: devkitpro/devkita64:latest`. O servidor do `dkp-pacman` falha às vezes; tente até 3 vezes com 5 s de intervalo (`dkp-pacman -Syy --noconfirm --needed <pacotes> && break`). Só serve para compilar o que não depende do jogo: o código gerado nunca vai para o CI.
+
 ## Ferramentas no lado do PC (upstream)
 
 Cada projeto de recompilação traz o próprio recompilador e scripts, que rodam no Windows, fora do MSYS2. O que foi preciso em cada jogo fica na ficha dele; por exemplo, [o PS2Recomp do GH Classic](../jogos/gh-classic/build.md).

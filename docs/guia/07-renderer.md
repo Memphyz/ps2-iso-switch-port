@@ -80,6 +80,63 @@ uam -s vert -o /tmp/mesh_vert.dksh /tmp/mesh.vert
 - **Bloco de código.** Shaders precisam de um `DkMemBlock` com `DkMemBlockFlags_Code`. Não podem ficar no heap de dados.
 - **`DkVtxAttribState` tem campos de bits anônimos.** Na inicialização agregada a ordem é `bufferId, isFixed, offset, size, type, isBgra`.
 
+### Do porte do God of War (deko3d)
+
+Achados no renderer do gow-nx ([jogos/god-of-war/renderer.md](../jogos/god-of-war/renderer.md)), que traduz a API gráfica do Vita para o deko3d.
+
+- **Inverter o Y sem tocar no shader.** O deko3d grava largura e altura do viewport também como recorte, sem sinal: **altura negativa vira recorte vazio** e nada é desenhado. Viewport sempre positivo, inversão por `dkCmdBufSetViewportSwizzles(DkSwizzle_NegativeY, ...)`. É a alternativa ao que fazemos no `dksh.cmake` (negar `gl_Position.y`), útil quando os shaders são gerados e não queremos reescrevê-los.
+- **`dkCmdBufClear` só volta ao começo do pedaço atual de memória,** que pode ser de uma vaga que a GPU ainda lê. Depois do `Clear`, devolva a memória da vaga liberada com `dkCmdBufAddMemory`.
+- **Escrita da CPU não passa pelo L2 da GPU.** No começo de cada lista: `dkCmdBufBarrier(DkBarrier_None, Image | Shader | Descriptors | L2Cache)`. Um descritor escrito **no meio** da lista pede `DkInvalidateFlags_Descriptors` logo depois.
+- **Anel de dados com cache da CPU** (`CpuCached | GpuCached`): o `memcpy` sai rápido, mas antes de cada envio é preciso `dkMemBlockFlushCpuCache` do trecho escrito. As alternativas `CpuUncached` não pedem descarga, mas cada escrita custa mais.
+- **Envios de textura numa lista à parte**, enviada antes da lista de desenhos e fechada com uma barreira `Full` + `Image | L2Cache`: sem barreira no meio dos desenhos.
+- **Cache em ladrilhos:** `dkCmdBufSetTileSize(64, 64)` + `dkCmdBufTiledCacheOp(Enable)`; antes de cada barreira, `dkCmdBufTiledCacheOp(Flush)`.
+- **Compressão e ZCULL.** `DkImageFlags_HwCompression` nos alvos de cor e profundidade reduz a banda (a GPU descomprime sozinha nas leituras e cópias). A ZCULL precisa de `DkQueueFlags_EnableZcull` na criação da fila.
+- **Copiar um alvo pelo 3D, não pelo motor 2D.** `dkCmdBufCopyImage` faz ~2 pixels por ciclo: 0,9 ms por cópia de 1271x720 a 307 MHz. Um triângulo de tela cheia com `texelFetch`, sem buffers de vértice, escreve pelos ROPs com compressão e sai mais barato. O motor 2D escreve pelo L2: depois dele basta invalidar `Image`.
+- **Imagens de 8 linhas ou menos** numa arena compartilhada: o deko3d monta com ladrilhos de um GOB e descreve com mais, invadindo a imagem seguinte. Use `DkImageFlags_CustomTileSize` com `DkTileSize_OneGob`.
+- **Erros da GPU aparecem um quadro depois,** na fence. Guarde um anel dos últimos passos gravados e despeje no `cbDebug` (com o log esvaziado dentro do callback).
+- **Enums que começam em 1.** APIs que seguem a ordem do Vulkan (GXM e o próprio Vulkan) precisam de `+1` para `DkCompareOp` e `DkStencilOp`.
+- **Locations sem atributo:** `isFixed = 1` com tipo `4x32 Float`, para o shader não ler lixo.
+- **Meio pixel do D3D9 com escala.** Um jogo que considera o centro do pixel em coordenada inteira precisa de +0,5 em pixel do console **antes** da escala. Com escala acima de 1, as primeiras `ceil(0,5·s − 0,5)` colunas e linhas de todo alvo nunca são desenhadas e mostram lixo: corte na apresentação.
+- **Filtro de estado redundante:** guarde o que já está gravado (alvo, shaders, blend, profundidade, viewport, texturas, atributos) e só grave o que mudou. Cada estado de vértice são dezenas de registradores.
+
+## Shaders traduzidos do console
+
+Quando os shaders não estão no upstream, e sim são traduzidos dos programas do console (GXP do Vita; microcódigo de VU do PS2, se um dia for o caso), o modelo do God of War é o certo:
+
+1. **Coletar jogando.** Os programas só existem na memória quando o jogo os carrega. O porte grava no SD cada programa que falta (`shaders/miss/<hash>.gxp`); o PC traduz e reempacota; repete até o log ficar limpo. GoW I: ~4.700 programas; os dois jogos: ~9.700; duas ou três rodadas por jogo. Sem o pacote completo, o GoW II para na primeira tela de carregamento com a GPU em 0%.
+2. **Um pacote, não arquivos soltos.** Abrir arquivo no SD custa ~20 ms. Índice na memória, `fseek` + `fread` num arquivo aberto uma vez. Com o pacote, falta não procura arquivo solto.
+3. **Chave pelo conteúdo:** FNV-1a 64 dos bytes do SPIR-V. O renderer refaz a conta sobre o código que o tradutor entrega em tempo de execução, então o tradutor não muda e conteúdos repetidos viram uma conversão só. Formato `"DKSPAK1\0"`, tabela `{u64 chave, u32 off, u32 tam}` ordenada (busca binária).
+4. **Conversão no PC:** `spirv-cross --version 460 --no-es` → transformações de texto → `uam`. Nada compila no console. Cache por arquivo numa pasta cujo nome inclui as opções.
+5. **Carga:** só a parte de código do DKSH (`buf + control_sz`) vai para o bloco `Code`; o control fica na CPU (`DkShaderMaker::control`). Confira a reserva `DK_SHADER_CODE_UNUSABLE_SIZE` no fim do bloco.
+6. **Shader ausente:** pule o desenho e registre uma vez.
+
+Duas transformações de texto que pesam muito no Maxwell:
+- **Uniforms como UBO, nunca SSBO de `float[]`.** O spirv-cross gera SSBO std430, e cada leitura vira um LDG pela L2 em todo vértice e pixel. Troque por `layout(std140) uniform { vec4 _m0[4096]; }` com `[i >> 2][i & 3]` (com índice literal, a posição calculada no script vira leitura direta do banco de constantes). Ligue uma janela de 64 KB, o máximo de um UBO. Cada bind de buffer regrava a constbuf do driver: só ligue o que os shaders leem.
+- **Sem pack/unpack de meia precisão.** Um tradutor que guarda duas metades de 16 bits num float gera `packHalf2x16`/`unpackHalf2x16` em toda escrita e leitura. **O `uam` não elimina essas conversões** (cada uma vira F2F/PRMT), e os fragment shaders do God of War saíam com ~3x as instruções. Troque cada posição que só é lida como par por uma variável `vec2`, e deixe o shader intocado se algum índice não for literal.
+
+Limitações do `uam` vistas lá: sem extensão de FP16; não otimiza pack/unpack de half. Ponha a revisão do `uam` e do spirv-cross na chave do cache.
+
+**Passes sem cor:** num pipeline com máscara de cor zero (sombra, pré-passe de profundidade), um fragment shader sem discard, sem store fora da cor, sem átomos e sem chamadas pode ser descartado. A análise conservadora do SPIR-V é barata.
+
+## Pós-processamento e escala
+
+- **FSR 1.0** (AMD, MIT): EASU para ampliar e RCAS para nitidez.
+  - **Pule o EASU quando a tela não passa de 1,05x a imagem** (720p no portátil: 1269 → 1280). É um passe de 12 amostras na tela toda por um ganho invisível. Ele também não serve para reduzir.
+  - **Com a nitidez em 0, use a padrão da AMD** (0,2 stop); senão, perto de 1x o FSR não muda nada. Nível 1..10 → `k = exp2(−2·(1 − s/10))`.
+  - Em compute: EASU escalar com 12 `imageLoad` (sem gathers) e RCAS em cruz de 5 amostras, com remoção de ruído; grupos de 8x8.
+- Cadeia do God of War: FXAA na resolução interna → EASU (se ampliar) → passe final no retângulo da tela (RCAS, cor, dither), todos com o mesmo triângulo de tela cheia. **Com tudo desligado, o blit de sempre**, custo zero.
+- **Proporção:** se a imagem difere da tela em menos de 1,5% (1271 contra 1280), estique em vez de faixas pretas.
+- **Portátil e TV:** a cada quadro, compare `appletGetOperationMode()`; se mudou, `nwindowSetDimensions` (1280x720 ou 1920x1080) e refaça a swapchain. A resolução interna pode ter um valor por modo.
+- **Diagnóstico de tela preta num passe:** ponha nos shaders um modo de teste ligado por uniform (só a amostra; só a coordenada) e leia de volta a média de cada estágio (`dkCmdBufCopyImageToBuffer`). Isola amostragem, coordenadas e descritores sem rebuild.
+
+## Vídeo (FMV) pelo NVDEC
+
+- FFmpeg do devkitPro com `AV_HWDEVICE_TYPE_NVTEGRA`; aceite só `AV_PIX_FMT_NVTEGRA` no `get_format`. Pela CPU, 1080p60 não aguenta.
+- **Cópia pelo VIC** (`av_hwframe_transfer_data`): endereço e pitch alinhados a 256 e páginas inteiras, ou o FFmpeg cai numa cópia pela CPU. Pool próprio (`av_buffer_pool_init` com `aligned_alloc(0x1000, ...)`), pitch `(w·bps + 255) & ~255`, plano UV num offset alinhado a 4 KB.
+- **YUV → RGB na GPU:** o quadro NV12 vai cru para o anel, e um shader de tela cheia o lê como storage buffer e converte (faixa limitada, BT.601 ou BT.709). A CPU só copia ~3 MB por quadro em 1080p.
+- Caminho do arquivo com `file:` na frente ([06-runtime.md](06-runtime.md), problema 11).
+- **Texturas de um quadro só** (vídeo do jogo decodificado na CPU): descarte rápido, senão a memória acaba em minutos.
+
 ## Tela de carregamento
 
 O jogo leva uns 35 s até o primeiro quadro (fontes, arquivos do disco) e mais uns 10 s até animar. Antes, isso era tela preta. Agora `switch/src/host/nx_loading.cpp` desenha uma tela inteira num único passe de shader (`switch/shaders/loading.frag`, sem texturas): chão de grade em perspectiva, anel de barras de espectro com arcos girando, "CARREGANDO" em pontos de LED e barra de progresso com porcentagem.

@@ -2,6 +2,8 @@
 
 Regras e ferramentas gerais em [guia/09-desempenho.md](../../guia/09-desempenho.md). Aqui ficam os números do GH e o que resolveu cada travadinha.
 
+**Os tempos de GPU abaixo foram medidos antes de 2026-12-10 e estão ~1,63x menores que os reais.** O frontend lia os carimbos do deko3d como nanossegundos, mas eles vêm em ticks da GPU (`dkTimestampToNs`: `ts * 625 / 384`). Por exemplo, os "4 ms por quadro" eram ~6,5 ms, e os "17 a 22 ms" da passada principal eram ~28 a 36 ms. As conclusões sobre a CPU não mudam. A resolução dinâmica também decidia com os números baixos.
+
 ## Alvo
 
 30 fps cravados na música (`frame_rate_cap = 30`), sem travadinhas. A CPU fica em 1785 MHz.

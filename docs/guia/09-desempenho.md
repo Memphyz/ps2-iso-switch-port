@@ -9,6 +9,9 @@ O que se aprendeu fazendo um recomp rodar liso no Switch. As regras e ferramenta
   - **threads de tempo real** (áudio, vídeo, streaming) ganham núcleo e prioridade próprios ([04-console.md](04-console.md));
   - a **thread principal** fica sozinha no núcleo 0, e as outras usam a máscara `0x6` (núcleos 1 e 2).
 - **Fixar uma thread por núcleo pode ser pior.** Duas threads pesadas que caem no mesmo núcleo dobram o tempo. Deixe cada uma preferir um núcleo, com uma máscara que permita os outros, e meça.
+  - **Exceção: exatamente três threads pesadas.** O God of War fixa `main` no núcleo 0, `Render` no 1 e a gravação de comandos de GPU no 2, cada uma sozinha (prioridades 0x2A, 0x2A, 0x2B), e deixa o resto com máscara `0x7`, rodando onde uma das três espera. O áudio fica a 0x28 e o log a 0x3B. No GoW II, isso junto com o `present` sem a trava global levou a cena pesada de 23–25 para 27–35 fps.
+- **Notificar só quando há quem espere.** No Horizon, `notify_one`/`notify_all` é uma syscall mesmo sem ninguém esperando. Primitivas emuladas (mutex, semáforo, event flag do console) devem contar quem espera e só notificar com `waiters > 0`.
+- **Soltar a trava global durante o vsync.** Envie os desenhos antes da espera, solte a trava durante o `dkSwapchainAcquireImage` (ou `vkAcquireNextImageKHR` + fence) e retome; a thread que grava o próximo quadro segue trabalhando. Na volta, confira se o estado (vaga, swapchain) não mudou.
 - **Escrita no SD é cara e trava tudo.** Escrever pouco por vez é pior: um BMP de 2,7 MB gravado linha a linha segurou o sistema de arquivos por 5 a 20 s. Monte o arquivo na memória e grave com um `fwrite`.
 - **O SD alimenta o jogo.** Log, capturas, `stat` periódico e leitura do disco disputam o mesmo cartão. Tudo que não é do jogo sai do caminho dele.
 - **Clock:** o próprio app sobe a CPU para 1785 MHz com `clkrstSetClockRate` no `userAppInit` e devolve na saída. Escolha primeiro o desempenho máximo; o equilíbrio com a bateria fica para depois.
@@ -55,6 +58,20 @@ Todas as faixas especiais começam em `0x10000000` ou acima, ou seja, depois da 
 - **Resultado no assembly:** o acesso comum virou `cmp; b.hi; ldr`. Um `static_assert` garante a premissa sobre as faixas especiais.
 
 **Beco sem saída:** pôr `__restrict` em `rdram` e `ctx` nas funções geradas, para o GCC manter os registradores do guest em registradores do host. O tamanho do código não mudou (16 bytes numa função de 8 KB): o GCC não aproveita a informação através das lambdas das macros. Não vale reescrever 12 mil arquivos por isso.
+
+**Contraponto do vitaRT:** lá, a base da RAM do Vita é um **global** (`arc_mem`). Sem mais nada, todo store na memória do guest podia, para o compilador, ter alterado o próprio ponteiro, e ele recarregava o global depois de cada escrita. Declarar `extern uint8_t *const arc_mem` para o código gerado (gravável só nos dois arquivos que o iniciam) levou uma função quente de 54 para 2 recargas, e a cena pesada do GoW II de 27–35 para 31–46 fps. No PS2Recomp, `rdram` chega como parâmetro e fica num registrador, então esse problema não existe; o que sobra é o aliasing com o `ctx`, que o `__restrict` não resolveu. Ao avaliar outro recompilador, olhe primeiro se a base da RAM é global.
+
+### Outros padrões do vitaRT
+
+- **Caches por thread com contador de geração.** Um array `thread_local` pequeno, indexado por hash do endereço, com `(chave, geração, valor)` em cada entrada; um contador atômico global sobe quando a tabela muda. Sem trava e sem `shared_ptr` no caminho quente. Usado para imports (512 entradas), ponteiros de função entre módulos (256), objetos do kernel por UID (16) e contexto da GPU (1).
+- **Contadores de estatística em lote:** incremente um contador `thread_local` e só faça `fetch_add(256)` a cada 256. O `fetch_add` por chamada fazia duas threads disputarem a mesma linha de cache.
+- **Cache direto de 16K entradas** antes da busca binária nos saltos indiretos (`arc_dispatch`). Candidato a medir no `lookupFunction` do PS2Recomp.
+- **Sem `malloc` por desenho:** vetores `static` reaproveitados com `clear()`. O `malloc` por desenho disputava a trava do heap com a thread de gravação.
+- **Não realinhar vértices:** a GPU do Tegra lê vértice desalinhado. Copiar todos os vértices para alinhar era o maior custo de CPU por desenho.
+- **min/max de índices com NEON** (`vminq_u16`/`vmaxq_u16` + `vminvq`/`vmaxvq`, 16 por volta).
+- **Gravação de comandos de GPU em outra thread:** os desenhos viram registros compactos numa fila SPSC; a gravadora só é acordada com 8 ou mais pendentes, e espera ativa por pouco tempo antes de dormir. Os dados que estão na RAM do console só têm o espaço reservado no anel; a cópia é feita por essa thread, porque o console só os reusa depois da cena.
+- **Log:** 256 KB de buffer, gravado por uma thread a 0x3B a cada 1 s. Antes, o `fflush` pela thread do jogo travava 50–90 ms a cada 10 s (o mesmo achado do nosso `nx_log.cpp`).
+- **Abrir arquivo no SD custa ~20 ms.** Milhares de arquivos pequenos viram um pacote com índice.
 
 ### Contabilidade do EE em lotes
 
@@ -109,6 +126,15 @@ O `[diag]` mostra `clocks raised again: N`.
 
 **Cuidado:** um sys-clk instalado aplica os próprios perfis por título e pode brigar com o app.
 
+**Perfil do `apm`: o sistema para de derrubar o clock** (do porte do God of War, [jogos/god-of-war/runtime.md](../jogos/god-of-war/runtime.md)). O sistema reaplica o **perfil de desempenho** dele, e é isso que derruba um `clkrstSetClockRate`. Pedir um perfil oficial ao `apm` muda o que o próprio sistema reaplica:
+- `apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, 0x92220008)` no portátil = CPU 1020 / **GPU 460,8** / memória 1331 MHz. O padrão é `0x92220007` (GPU 307,2). Devolva o padrão na saída. É o perfil que jogos comerciais pedem; não é overclock.
+- O `clkrst` continua como reforço: o God of War confere a GPU a cada 15 quadros (~0,25 s) e reaplica se caiu.
+- Na base, o sistema já dá GPU 768 e memória 1600.
+- **Não use `ApmCpuBoostMode_FastLoad` durante o jogo:** ele sobe a CPU para 1785 MHz e **derruba a GPU para 76,8 MHz**.
+- **A testar no GH:** os perfis do modo Normal não chegam à CPU de 1785 que pedimos. O próximo passo é listar no console os perfis que o `apm` aceita e combinar `apm` (para o sistema parar de derrubar) com `clkrst` (para a CPU).
+
+Política diferente da nossa: o God of War voltou ao clock de fábrica na v1.1 e chegou a 30 fps no GoW II com a CPU a 1020 MHz, otimizando o runtime. Para nós, primeiro o máximo; o equilíbrio vem depois.
+
 ### Ritmo de quadros
 
 - Se o jogo conta o tempo pelos ciclos do console original, um vblank mais longo produz menos quadros do **mesmo** jogo. Isso permite cravar 30 fps sem acelerar nem desacelerar a jogabilidade.
@@ -125,8 +151,13 @@ Uma rodada no console é cara: copiar, abrir, jogar uma música, ler o log. Ponh
 | `[hitch] host` | laço da thread principal acima de 45 ms, por etapa (fence, acquire, espera do quadro, gravação, envio), com a E/S e as travas desse quadro | frontend |
 | `[hitch] game` | quadro do jogo acima de 45 ms, com E/S e travas, e as pilhas desse quadro num arquivo próprio | `nx_profile.cpp` |
 | `[diag]` por segundo | `_read_r`, `_write_r`, `_open_r`, `_stat_r` por tipo de thread (chamadas, KB, tempo, pior); a abertura mais lenta, com o caminho; a trava mais lenta, com quem chamou; o cache de disco; a arena do alocador. A cada 5 s, clocks e temperatura do SoC | `nx_diag.cpp` |
-| tempo de GPU | `dkCmdBufReportCounter(DkCounter_Timestamp)` entre as etapas do quadro, lido depois da fence do slot (16 bytes por relatório, em ns) | frontend e renderer |
+| tempo de GPU | `dkCmdBufReportCounter(DkCounter_Timestamp)` entre as etapas do quadro, lido depois da fence do slot. Cada relatório tem 16 bytes; o carimbo é a segunda palavra de 64 bits, **em ticks da GPU**: converta com `dkTimestampToNs` (`ts * 625 / 384`, em `deko3d.h`) | frontend e renderer |
 | uso de núcleo por thread | `svcGetInfo(InfoType_ThreadTickCount, handle, UINT64_MAX)` sobre `armGetSystemTick`, por segundo | `nx_threads.cpp` |
+
+**Erro de unidade, corrigido em 2026-12-10:** `switch/src/host/nx_frontend.cpp` (`readGpuTimes`) tratava o carimbo como nanossegundos, inclusive os que o `nx_scene_renderer.cpp` grava. Os tempos de GPU do `[pace]` medidos antes disso estão **~1,63x menores que os reais**, e a resolução dinâmica decidia com eles. Agora a diferença passa por `dkTimestampToNs`.
+
+- **Tire o vsync da conta.** O God of War põe a espera da imagem da swapchain na fila (`dkQueueWaitFence`) entre dois carimbos e subtrai o intervalo. Contar o vsync como GPU fazia a geração de quadros pausar à toa.
+- **Diagnóstico por desenho, amostrado:** uma vaga a cada 4 ganha carimbos em volta de cada desenho; os tempos são agregados por (alvo, hash do vertex shader, hash do fragment shader), e o log traz os 25 mais caros. A chave aponta direto o shader culpado. Gargalo: GPU ocupada acima de 85% do tempo entre apresentações → GPU; CPU esperando a fence mais de 25% → GPU com a CPU parada; senão, CPU ou ritmo do jogo.
 
 Notas:
 - Para medir travas, conte o `pthread_mutex_lock` só quando o `trylock` falha. Assim o custo fica só na contenção.

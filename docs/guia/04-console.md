@@ -36,6 +36,8 @@ Pela instalação de rede, MTP ou cartão do DBI. Um NSP assinado por você prec
 | Erro fatal do sistema | `sd:/atmosphere/fatal_reports/` |
 | Log do próprio jogo | a pasta de dados do jogo no SD |
 
+| O app fechou com o erro 2168-0001 e nenhum log | saída por `abort`, `exit` ou exceção com threads vivas: o hbloader descarregou o NRO ([06-runtime.md](06-runtime.md), problema 8) |
+
 O `<tick>` no nome é segundos desde 1970: `date -d @<tick>` diz quando foi. Para saber o que um código `2XXX-YYYY` quer dizer, procure o módulo no código do Atmosphère (o 2009 é o loader, por exemplo) e o número no `results` dele.
 
 ## Controles (SDL3 no Switch)
@@ -47,6 +49,9 @@ O `<tick>` no nome é segundos desde 1970: `date -d @<tick>` diz quando foi. Par
 - **Botões de face.** O SDL nomeia os botões do controle do Switch pela posição: o de baixo (`SOUTH`) é o B do Switch. Um jogo de Xbox ou PlayStation usa o de baixo para confirmar.
   - **Correção:** `nx_joystick.c` troca `a`↔`b` e `x`↔`y` no mapeamento do próprio SDL (`SDL_GetGamepadMappingForGUID` + `SDL_AddGamepadMapping`). Assim A confirma e B volta.
   - Decida por jogo: em um jogo que mostra os ícones do Switch, a troca não é desejada.
+- **Analógico redondo contra quadrado.** O stick do Switch é redondo: na diagonal, cada eixo chega só a ~71%. Os sticks do Vita (e quase os do DualShock) chegam aos cantos, e um jogo que lê os eixos separados anda mais devagar na diagonal. Correção do porte do God of War: manter a direção e fazer a força (distância do centro, saturada em 1) valer o maior eixo, `k = mag / max(|dx|, |dy|)`. Confira por jogo.
+- **Ícones dos botões sem arte própria:** a fonte compartilhada `PlSharedFontType_NintendoExt` (`plGetSharedFontByType`) tem os glifos na área de uso privado: A = U+E0E0, B = U+E0E1, X = U+E0E2, Y = U+E0E3, L = U+E0E4, R = U+E0E5, + = U+E0EF. Com FreeType, `FT_New_Memory_Face` direto sobre a memória da fonte, e um cache de glifos (sem ele, o FreeType dominava o tempo de quadro do launcher do God of War).
+- **Combinação reservada para um menu do porte:** o God of War usa R + Plus. Com R apertado, o Plus não chega ao jogo; com o menu aberto, e até os botões serem soltos depois de fechar, o jogo recebe um estado neutro.
 - **Teste remoto:** o `sys-botbase` v2.5 (olliz0r) vai em `atmosphere/contents/430000000000000B/` (`exefs.nsp` + `flags/boot2.flag`). Ele abre a porta 6000 para apertar botões e tirar capturas (`pixelPeek`) sem ninguém no console.
 
 ## Áudio: a thread do dispositivo pode morrer de fome
@@ -58,5 +63,17 @@ O `<tick>` no nome é segundos desde 1970: `date -d @<tick>` diz quando foi. Par
   - **Correção:** `nx_trace.cpp` embrulha `audrvVoiceAddWaveBuf` e `audrenWaitFrame`. Depois de 200 ms sem buffer novo, para a voz, marca os buffers como concluídos, reenfileira o último e religa a voz.
   - O log mostra `[audio] device restarted`.
 - **Regra para qualquer porte:** toda thread de tempo real (áudio, vídeo) precisa de núcleo e prioridade definidos à mão.
+
+### `audout` direto (sem SDL)
+
+O porte do God of War toca pelo `audout` da libnx, sem SDL ([jogos/god-of-war/runtime.md](../jogos/god-of-war/runtime.md)):
+- **Só 48 kHz.** Outra taxa precisa de reamostragem; a linear basta, guardando a última amostra do bloco anterior para interpolar entre blocos.
+- **Buffers alinhados a 0x1000 e com tamanho múltiplo de 0x1000** (`aligned_alloc`).
+- 4 buffers de 10 ms (40 ms de latência). Laço: `audoutWaitPlayFinish` devolve o buffer tocado, que é reenchido e reenfileirado com `audoutAppendAudioOutBuffer`.
+- Se o `audoutInitialize` falhar, siga sem som em vez de travar.
+- **Mixer:** cada voz só volta a tocar com 32 ms no anel (evita micro-cortes no começo de cada som); um limitador suave acima de 0,9 (`0.9 + 0.1·tanh((|x|−0.9)/0.1)`) antes de converter para `int16`.
+- A thread de áudio a 0x28, acima da gravação de comandos de GPU no núcleo 2, foi a última etapa para os 30 fps estáveis do GoW II e tirou os engasgos.
+- Áudio comprimido (ATRAC9, MP3) se decodifica numa thread à parte, com cache de PCM, e nunca na thread de áudio.
+- Antes de passar a vez a outro NRO, pare a voz e chame `audoutStopAudioOut` e `audoutExit`, para o próximo poder abrir o serviço.
 
 Desempenho, travadinhas e as ferramentas de medida estão em [09-desempenho.md](09-desempenho.md).

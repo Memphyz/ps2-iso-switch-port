@@ -76,6 +76,18 @@ Registre na ficha de cada jogo:
 - **Wraps do jogo:** quais e por quê.
 - **Tempo gasto por etapa:** é o número que diz onde a ferramenta economiza mais.
 
+## Segundo caso estudado: vitaRT (God of War, PS Vita)
+
+O porte de terceiros do God of War ([jogos/god-of-war](../jogos/god-of-war/README.md)) mostra uma travessia PC → Switch feita com outro recompilador. O que ele acrescenta à ferramenta:
+
+- **O recompilador é um parâmetro.** PS2Recomp gera C++ com o estado do console num `ctx`; vitaRT gera C com a base da RAM num global. Os problemas de runtime do Switch (06) se repetem; os de codegen (09) dependem do recompilador.
+- **Patches contra um commit fixo** (`setup.sh`: `git archive` do upstream + `git apply` + a camada do Switch por cima) é a alternativa ao nosso "sombras + wraps". Funciona, mas cada atualização do upstream obriga a refazer patches de centenas de KB. As sombras escalam melhor; os patches cobrem mudanças que um wrap não alcança.
+- **Vários executáveis do console no mesmo NRO:** cada módulo compilado à parte, juntado com `ld -r`, isolado com `objcopy -G` e `--redefine-sym` (prefixo por módulo) e registrado numa tabela estática. A ferramenta precisa disso para jogos com overlays, IRX ou bibliotecas do sistema recompiladas.
+- **Shaders do console coletados jogando** (07): uma etapa que não é automática no sentido de "sem console", porque exige jogar. A ferramenta pode guiar as rodadas (SD → PC → pacote → SD).
+- **Flags do código gerado que não devem faltar:** `-fwrapv` (aritmética com sinal dá a volta, como no console), `-fno-strict-aliasing` (o código gerado lê a mesma memória por tipos diferentes), `-ffp-contract=off` (sem FMA implícito, que arredonda diferente do console), `-ffunction-sections -fdata-sections` + `--gc-sections`, mapa do link (`-Wl,-Map`) para resolver o PC de um crash.
+- **Campos novos para o manifesto:** módulos do console e o plano de link; ferramenta de extração do disco (PKG + licença no Vita); pasta de shaders e a ferramenta de tradução; renderizador escolhido; combinação de botões do menu do porte.
+- **Dependência que some:** o vitaRT saiu do GitHub. A ferramenta deve guardar uma cópia de cada upstream no commit usado.
+
 ## Perguntas em aberto
 
 - **Gerar o renderer:** dá para gerar automaticamente o lado GPU a partir de um renderer Vulkan? O mapeamento de [07](07-renderer.md) é mecânico em boa parte (push constants, sets, barreiras). O lado de pipelines e render passes ainda é manual.
