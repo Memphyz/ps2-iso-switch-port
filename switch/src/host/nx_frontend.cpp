@@ -485,21 +485,23 @@ namespace gh2
             if (!gpuTimed[index] || !gpuTimes[index])
                 return;
             const uint64_t *stamps = static_cast<const uint64_t *>(gpuTimes[index].cpu());
-            // Each report: the counter, then the GPU's timestamp in ns.
+            // Each report: the counter, then the GPU's timestamp in GPU ticks
+            // (dkTimestampToNs converts: ts * 625 / 384).
             const uint64_t start = stamps[1], scene = stamps[3], end = stamps[5];
             // The scene's own (SceneRenderer::setStamps), 0 when not reached.
             const uint64_t shadows = stamps[7], postStart = stamps[9], postEnd = stamps[11];
-            const auto span = [](uint64_t from, uint64_t to) { return from && to > from ? (to - from) / 1.0e6 : 0.0; };
+            const auto ms = [](uint64_t ticks) { return dkTimestampToNs(ticks) / 1.0e6; };
+            const auto span = [&ms](uint64_t from, uint64_t to) { return from && to > from ? ms(to - from) : 0.0; };
             lastShadowMs = span(start, shadows);
             lastPostMs = span(postStart, postEnd);
             lastMainMs = span(shadows, scene) - lastPostMs;
             shadowWorst = std::max(shadowWorst, lastShadowMs);
             postWorst = std::max(postWorst, lastPostMs);
             mainWorst = std::max(mainWorst, lastMainMs);
-            if (end > start && end - start < 1000000000ull)
+            if (end > start && dkTimestampToNs(end - start) < 1000000000ull)
             {
-                lastGpuMs = (end - start) / 1.0e6;
-                lastSceneGpuMs = scene > start ? (scene - start) / 1.0e6 : 0.0;
+                lastGpuMs = ms(end - start);
+                lastSceneGpuMs = scene > start ? ms(scene - start) : 0.0;
                 gpuMsSum += lastGpuMs;
                 ++gpuFrames;
                 gpuMsWorst = std::max(gpuMsWorst, lastGpuMs);
