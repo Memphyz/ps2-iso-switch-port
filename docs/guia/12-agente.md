@@ -75,8 +75,8 @@ O agente fica ~150 ms fora do ar.
 | `install arq.nsp [--nand]` | instala um NSP em fluxo: nada passa pelo SD, então um NSP acima de 4 GB serve |
 | `installfile /caminho.nsp` | instala um NSP que já está no SD |
 | `uninstall <id>` | desinstala (`nsDeleteApplicationCompletely`) |
-| `launch [--right N]` | abre o ícone da tela inicial (o primeiro é o último instalado ou jogado) e confirma o usuário |
-| `takeover` | abre o menu de homebrew como aplicativo (segura R e confirma no primeiro ícone) |
+| `launch [--right N] [--title ID]` | abre o ícone da tela inicial (o primeiro é o último instalado ou jogado) e confirma o usuário; com `--title`, tenta os ícones em ordem e fecha na hora os que não são o título (a ordem da tela inicial não é a da lista de aplicativos). Antes de qualquer A, confere na captura de tela que o cursor está no primeiro ícone (precisa do Pillow) |
+| `takeover` | abre o menu de homebrew como aplicativo (segura R e confirma no primeiro ícone); só aceita títulos `0100…`, os únicos em que o Atmosphère faz o takeover |
 | `run [-s] [--seconds N] [-p /caminho] arq.nro [args]` | takeover + envio do NRO pelo protocolo do nxlink. Com `-s`, o stdout do NRO volta para o terminal |
 | `press <botões> [--ms N]`, `hold [botões]`, `stick L\|R x y`, `detach` | controle virtual. Botões: A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT RIGHT HOME CAPTURE LSTICK RSTICK; juntos com `+` |
 | `shot [arq.jpg]` | tela em JPEG 1280x720 |
@@ -125,11 +125,14 @@ py nxagent/nxagent.py get /atmosphere/crash_reports/<arquivo>.log -
 | Sintoma | Causa | O que fazer |
 |---|---|---|
 | `login refused` | chave errada ou ausente | veja "Perdi o acesso" |
+| no meio de um envio longo: `USBError: No such device` e, logo depois, nem a rede responde (`WinError 10060`) | o console entrou em repouso automático, parado na tela inicial | a pessoa acorda o console; para sessões longas, Configurações → Modo de repouso → Nunca. O arquivo pela metade fica como `.nxpart` ou some; reenvie |
 | `info` conecta mas não responde; `ConnectionResetError` logo depois do login | um comando está rodando ou preso no outro transporte: os comandos têm uma trava única | espere: um comando USB cortado desiste em 15 s. Na v0.3.0 ou antes, um `PUT` USB grande travava tudo até o reboot |
 | `--usb`: "o agente não respondeu pelo USB" | um comando USB anterior ainda espera bytes | rode de novo: o cliente fica 17 s calado entre os `HELLO` para o comando desistir |
 | `--usb`: "console não encontrado no USB" | cabo, `usb on` desligado ou sem driver WinUSB | `usb on` pela rede; driver pelo Zadig (seção USB) |
 | `0x615 could not open caps:sc` | o sys-botbase segura a única sessão livre de captura | o cliente já cai para o `pixelPeek` do sys-botbase na porta 6000 |
 | depois de `killapp`: "O software foi fechado porque ocorreu um erro" | encerramento à força | `press A` fecha o diálogo; prefira `close` |
+| a macro abriu as Configurações ou o Modo avião | depois de um boot o cursor fica nos botões de cima, e segurar ← dá a volta na fileira | `home_first_tile` aperta ← uma vez por vez e confere na captura; sem o primeiro ícone selecionado, para sem apertar A |
+| `could not open caps:sc` no meio de uma macro | o serviço de captura tem poucas sessões | `screen()` tenta de novo e usa o sys-botbase |
 | `takeover` não abre nada | o primeiro ícone pede usuário e o R foi solto antes, ou não há jogo no primeiro ícone | `shot` para ver; a macro já repete A segurando R |
 | `run` trava ou dá timeout ao enviar | o servidor nxlink do sphaira morreu (um connect e close anterior) | `close` e `run` de novo: o takeover reabre o sphaira |
 | `nxlink.exe` trava | o sphaira não responde à descoberta UDP | use `run`, que fala TCP direto |

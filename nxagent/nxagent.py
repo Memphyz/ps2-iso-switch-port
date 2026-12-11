@@ -506,52 +506,116 @@ def c_tail(a, args):
         time.sleep(args.interval)
 
 
-def takeover(a, host, wait=8.0):
-    """Closes the open app and reopens the last-played one holding R, so
-    Atmosphère's hbloader opens hbmenu as an application (full memory)."""
+def screen(a, tries=8):
+    """The screen as a Pillow image (pip install pillow), retrying when
+    caps:sc is busy."""
+    from io import BytesIO
+    from PIL import Image
+    for attempt in range(tries):
+        try:
+            return Image.open(BytesIO(a.call("SHOT"))).convert("RGB")
+        except AgentError as e:
+            if "caps:sc" not in str(e):
+                raise
+            try:  # sys-botbase keeps caps:sc's session; it shoots for us
+                return Image.open(BytesIO(botbase_shot(a.host))).convert("RGB")
+            except OSError:
+                if attempt == tries - 1:
+                    raise e
+            time.sleep(2)
+
+
+def first_tile_selected(image):
+    """Whether the HOME menu shows its first game tile selected: the selected
+    tile grows into a light card, whose left edge (x 79-83, y 400-630) is
+    light grey; unselected, that strip is the wallpaper."""
+    pixels = [image.getpixel((x, y)) for x in (79, 81, 83) for y in range(400, 631, 10)]
+    light = sum(1 for p in pixels if min(p) > 170 and max(p) - min(p) < 30)
+    return light >= len(pixels) * 0.8
+
+
+def home_first_tile(a, steps=14):
+    """Puts the HOME menu's cursor on its first game tile, wherever it was
+    (after a boot it can sit on the buttons above, and A there opens
+    Settings). One LEFT at a time, each checked on the screen: holding LEFT
+    wraps past the first tile to the row's end. Raises if it never gets
+    there, so nothing is pressed on whatever is selected instead."""
+    a.call("PRESS", "HOME", 150)
+    time.sleep(1.5)
+    a.call("PRESS", "DOWN", 100)
+    time.sleep(0.6)
+    for _ in range(steps):
+        if first_tile_selected(screen(a)):
+            return
+        a.call("PRESS", "LEFT", 100)
+        time.sleep(0.6)
+    raise AgentError("o cursor não chegou ao primeiro ícone da tela inicial; nada foi aberto")
+
+
+def open_tile(a, steps, hold_r=False, wait=8.0):
+    """From the HOME menu (cursor on the first tile), opens the tile `steps`
+    to the right and returns the program id that came up, or None. With
+    hold_r, R stays down until the process exists: Atmosphère reads it then,
+    after the user picker some games show. Never presses A once an app is
+    up: in hbmenu, A opens an NRO."""
     close_app(a)
-    # On the HOME menu the cursor sits on the last app: hold R, press A.
-    # Atmosphère reads R when the process is created, which comes after the
-    # user picker some games show: keep R down and confirm with A until an
-    # app is up. Never press A once it is: in hbmenu, A opens an NRO.
-    a.call("HOLD", "R")
-    time.sleep(0.3)
+    home_first_tile(a)
+    for _ in range(steps):
+        a.call("PRESS", "RIGHT", 100)
+        time.sleep(0.25)
+    if hold_r:
+        a.call("HOLD", "R")
+        time.sleep(0.3)
     t = time.time()
-    opened = False
-    while time.time() - t < wait:
+    opened = None
+    while time.time() - t < wait and not opened:
         a.call("PRESS", "A", 150)
         step = time.time()
         while time.time() - step < 1.5:
             try:
-                a.text("APP")
-                opened = True
+                opened = a.text("APP").split("\t")[1].strip().upper()
                 break
-            except AgentError:
+            except (AgentError, IndexError):
                 time.sleep(0.25)
-        if opened:
-            break
-    time.sleep(1.5)  # hbloader checks R as the process starts
-    a.call("HOLD", "")
+    if hold_r:
+        time.sleep(1.5)  # hbloader checks R as the process starts
+        a.call("HOLD", "")
     return opened
 
 
-def c_launch(a, args):
-    """Opens the tile under the HOME menu cursor (the last installed or
-    played title comes first) as a normal app, confirming the user picker."""
-    close_app(a)
-    for _ in range(args.right):
-        a.call("PRESS", "RIGHT", 100)
-    t = time.time()
-    while time.time() - t < 15:
-        a.call("PRESS", "A", 150)
-        step = time.time()
-        while time.time() - step < 2.0:
-            if app_running(a):
-                print(a.text("APP"))
-                return
-            time.sleep(0.25)
-    sys.exit("nenhum aplicativo abriu: veja a tela com 'shot'")
+def open_title(a, want, hold_r=False, tiles=12):
+    """Opens the first HOME tile whose program id `want(id)` accepts. The
+    tiles' order is the HOME menu's own (most recently played first), which
+    no service here gives, so each tile is tried in turn: a wrong one is
+    closed at once, while it still loads (before it writes anything). The
+    one opened moves to the front; the ones after it keep their places."""
+    for steps in range(tiles):
+        got = open_tile(a, steps, hold_r)
+        if got and want(got):
+            return got
+        if got:
+            print(f"aberto {got} no ícone {steps}: não é o pedido, fechando", file=sys.stderr)
+            close_app(a)
+    return None
 
+
+def takeover(a, host, wait=8.0):
+    """Opens hbmenu as an application (full memory): a real game (id
+    0100...) opened holding R. Atmosphère only takes over application ids;
+    homebrew titles (0500..., like a port's NSP) just open."""
+    return open_title(a, lambda t: t.startswith("01"), hold_r=True) is not None
+
+def c_launch(a, args):
+    """Opens a title as a normal app, confirming the user picker: the tile
+    under the cursor plus --right, or with --title, the tile of that program
+    id (wrong tiles are opened and closed on the way)."""
+    if args.title:
+        got = open_title(a, lambda t: t == args.title.upper())
+        if not got:
+            sys.exit(f"{args.title} não está entre os primeiros ícones da tela inicial")
+    elif not open_tile(a, args.right, wait=15):
+        sys.exit("nenhum aplicativo abriu: veja a tela com 'shot'")
+    print(a.text("APP"))
 
 def c_takeover(a, args):
     if not takeover(a, a.host):
@@ -895,6 +959,7 @@ def main():
     s.add_argument("--seconds", type=float, default=0)
     s = add("launch", c_launch, "abrir o jogo selecionado na tela inicial (o 1o é o último instalado/jogado)")
     s.add_argument("--right", type=int, default=0, help="ícones à direita do primeiro")
+    s.add_argument("--title", help="program id: abre o ícone desse título (testa um por um)")
     add("takeover", c_takeover, "abrir o hbmenu como aplicativo (segurando R no último jogo)")
     s = add("run", c_run, "abrir um NRO como aplicativo via hbmenu + nxlink")
     s.add_argument("nro")

@@ -57,13 +57,13 @@ static bool attach(Conn* c) {
     if (g_attached) return true;
     Result rc = hiddbgInitialize();
     if (R_FAILED(rc)) {
-        reply_err(c, rc, "could not open hid:dbg");
+        if (c) reply_err(c, rc, "could not open hid:dbg");
         return false;
     }
     rc = hiddbgAttachHdlsWorkBuffer(&g_session, g_workmem, sizeof(g_workmem));
     if (R_FAILED(rc)) {
         hiddbgExit();
-        reply_err(c, rc, "hiddbgAttachHdlsWorkBuffer");
+        if (c) reply_err(c, rc, "hiddbgAttachHdlsWorkBuffer");
         return false;
     }
     HiddbgHdlsDeviceInfo info = {0};
@@ -77,7 +77,7 @@ static bool attach(Conn* c) {
     if (R_FAILED(rc)) {
         hiddbgReleaseHdlsWorkBuffer(g_session);
         hiddbgExit();
-        reply_err(c, rc, "hiddbgAttachHdlsVirtualDevice");
+        if (c) reply_err(c, rc, "hiddbgAttachHdlsVirtualDevice");
         return false;
     }
     memset(&g_state, 0, sizeof(g_state));
@@ -92,7 +92,30 @@ static bool attach(Conn* c) {
     return true;
 }
 
-static Result push_state(void) { return hiddbgSetHdlsState(g_handle, &g_state); }
+static void release(void) {
+    if (!g_attached) return;
+    hiddbgDetachHdlsVirtualDevice(g_handle);
+    hiddbgReleaseHdlsWorkBuffer(g_session);
+    hiddbgExit();
+    g_attached = false;
+    agent_log("virtual controller detached");
+}
+
+// The state pushed to the virtual controller. After the console sleeps, hid
+// forgets the device and every push fails (0x1c24ca): attach a new one,
+// keeping the buttons held, and push again.
+static Result push_state(void) {
+    Result rc = hiddbgSetHdlsState(g_handle, &g_state);
+    if (R_SUCCEEDED(rc)) return rc;
+    agent_log("virtual controller lost (0x%x), attaching again", rc);
+    HiddbgHdlsState keep = g_state;
+    release();
+    if (!attach(NULL)) return rc;
+    g_state.buttons = keep.buttons;
+    g_state.analog_stick_l = keep.analog_stick_l;
+    g_state.analog_stick_r = keep.analog_stick_r;
+    return hiddbgSetHdlsState(g_handle, &g_state);
+}
 
 // HOLD [buttons]: the buttons held from now on (none releases everything).
 void cmd_hold(Conn* c, int argc, char** argv) {
@@ -162,12 +185,6 @@ void cmd_stick(Conn* c, int argc, char** argv) {
 void cmd_detach(Conn* c, int argc, char** argv) {
     (void)argc;
     (void)argv;
-    if (g_attached) {
-        hiddbgDetachHdlsVirtualDevice(g_handle);
-        hiddbgReleaseHdlsWorkBuffer(g_session);
-        hiddbgExit();
-        g_attached = false;
-        agent_log("virtual controller detached");
-    }
+    release();
     reply_ok(c, NULL, 0);
 }
