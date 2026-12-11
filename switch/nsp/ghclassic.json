@@ -1,8 +1,8 @@
 {
 	"name":	"ghclassic",
-	"program_id":	"0x0500000047480000",
-	"program_id_range_min":	"0x0500000047480000",
-	"program_id_range_max":	"0x0500000047480000",
+	"program_id":	"0x01004748C1A50000",
+	"program_id_range_min":	"0x01004748C1A50000",
+	"program_id_range_max":	"0x01004748C1A56000",
 	"main_thread_stack_size":	"0x00400000",
 	"main_thread_priority":	44,
 	"default_cpu_id":	0,

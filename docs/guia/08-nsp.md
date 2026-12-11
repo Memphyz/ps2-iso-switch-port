@@ -35,7 +35,7 @@ O JSON do `npdmtool` (modelo em `switch/nsp/ghclassic.json`):
 
 ### IDs
 
-Use a faixa `05xxxxxxxxxxx000`, que é usada por homebrew e fica longe da de títulos oficiais, terminando em `000` como um aplicativo base. Dê um ID por jogo e por edição, para que cada um seja um título separado com o próprio save do sistema.
+Use um ID de **aplicativo**, `0100xxxxxxxxx000`. A faixa `05…`, comum em homebrew, também instala e abre, mas o *title takeover* do Atmosphère (segurar R ao abrir para cair no hbmenu com a memória cheia) só vale para `0100…`. Para não colidir com um jogo real, monte o meio com algo do projeto: o GH Classic usa `01004748C1A5x000` ("GH" = `4748`, `C1A5` = "classic"). Termine em `000` (aplicativo base) e espace os títulos em `0x2000`, porque a atualização de um ocupa `+0x800` e os DLCs `+0x1000…`. Dê um ID por jogo e por edição. Coloque a faixa inteira em `program_id_range_min/_max` do NPDM. Se a pasta de dados vier da edição, e não do ID, trocar o ID não perde save; o título antigo é desinstalado à parte.
 
 ## Chaves e assinatura
 

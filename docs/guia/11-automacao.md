@@ -58,7 +58,7 @@ argumento_pasta = "--data"
 [[edicao]]
 id = "gh2"
 titulo = "GH Classic: Guitar Hero II"
-program_id = "0500000047481000"
+program_id = "01004748C1A52000"
 discos = ["Guitar Hero II (USA)"]
 icone = { capa = "Guitar Hero II (USA)", recorte = [0, 85, 512] }
 ```

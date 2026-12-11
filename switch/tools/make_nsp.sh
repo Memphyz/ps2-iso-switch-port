@@ -36,11 +36,16 @@ disc() {
     find "$isos" -type f -iname "$1" 2>/dev/null | sort | head -1
 }
 
+# Application ids (0100...): Atmosph�re's hbmenu takeover (hold R while
+# opening) works only for those. "GH" (4748) and C1A5 ("classic") make a
+# collision with a real game's id unlikely; 0x2000 apart, so one's update
+# (+0x800) and add-ons (+0x1000...) never reach the next. The data
+# directory follows the edition, not the id: saves stay across id changes.
 case "$edition" in
-"")    title=0500000047480000; name="GH Classic"; file=GHClassic; games="" ;;
-gh2)   title=0500000047481000; name="GH Classic: Guitar Hero II"; file=GHClassic-GH2; games="gh2" ;;
-gh1)   title=0500000047482000; name="GH Classic: Guitar Hero"; file=GHClassic-GH1; games="gh2 gh1" ;;
-gh80s) title=0500000047483000; name="GH Classic: Rocks the 80s"; file=GHClassic-GH80s; games="gh2 gh80s" ;;
+"")    title=01004748C1A50000; name="GH Classic"; file=GHClassic; games="" ;;
+gh2)   title=01004748C1A52000; name="GH Classic: Guitar Hero II"; file=GHClassic-GH2; games="gh2" ;;
+gh1)   title=01004748C1A54000; name="GH Classic: Guitar Hero"; file=GHClassic-GH1; games="gh2 gh1" ;;
+gh80s) title=01004748C1A56000; name="GH Classic: Rocks the 80s"; file=GHClassic-GH80s; games="gh2 gh80s" ;;
 *)     echo "NSP: edição desconhecida '$edition' (gh2, gh1 ou gh80s)" >&2; exit 1 ;;
 esac
 

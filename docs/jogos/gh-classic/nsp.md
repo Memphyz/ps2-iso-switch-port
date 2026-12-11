@@ -6,12 +6,12 @@ Técnica geral (NPDM, chaves, hacBrewPack, disco no romfs, ícones) em [guia/08-
 
 | Arquivo | Alvo | ID | Nome | Discos no romfs | Dados no SD |
 |---|---|---|---|---|---|
-| `GHClassic.nsp` (45 MB) | `ghclassic_nsp` | 0500000047480000 | GH Classic | nenhum: lê de `PUT_DISC_HERE` | `/switch/ghclassic` |
-| `GHClassic-GH2.nsp` (4,4 GB) | `ghclassic_nsp_gh2` | 0500000047481000 | GH Classic: Guitar Hero II | GH II | `/switch/ghclassic-gh2` |
-| `GHClassic-GH1.nsp` (6,6 GB) | `ghclassic_nsp_gh1` | 0500000047482000 | GH Classic: Guitar Hero | GH II + GH1 | `/switch/ghclassic-gh1` |
-| `GHClassic-GH80s.nsp` (6,2 GB) | `ghclassic_nsp_gh80s` | 0500000047483000 | GH Classic: Rocks the 80s | GH II + 80s | `/switch/ghclassic-gh80s` |
+| `GHClassic.nsp` (45 MB) | `ghclassic_nsp` | 01004748C1A50000 | GH Classic | nenhum: lê de `PUT_DISC_HERE` | `/switch/ghclassic` |
+| `GHClassic-GH2.nsp` (4,4 GB) | `ghclassic_nsp_gh2` | 01004748C1A52000 | GH Classic: Guitar Hero II | GH II | `/switch/ghclassic-gh2` |
+| `GHClassic-GH1.nsp` (6,6 GB) | `ghclassic_nsp_gh1` | 01004748C1A54000 | GH Classic: Guitar Hero | GH II + GH1 | `/switch/ghclassic-gh1` |
+| `GHClassic-GH80s.nsp` (6,2 GB) | `ghclassic_nsp_gh80s` | 01004748C1A56000 | GH Classic: Rocks the 80s | GH II + 80s | `/switch/ghclassic-gh80s` |
 
-- **Os IDs:** `4748` é "GH" em ASCII.
+- **Os IDs:** `4748` é "GH" em ASCII e `C1A5` lembra "classic"; ID de aplicativo (`0100…`) para o takeover do hbmenu funcionar a partir deles. Até 2026-12-11 eram `050000004748x000`: quem instalou esses desinstala à parte, os saves ficam no SD.
 - **O GH II vai em todas** porque é ele que roda; o GH1 e o 80s entram como conteúdo por cima dele (`content/games.h`).
 - **De onde vêm os discos:** o `make_nsp.sh` procura pelo nome em `ISOS/`. As variáveis `GHC_DISC_*` trocam o caminho.
 
