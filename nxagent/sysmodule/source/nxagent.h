@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <switch.h>
 
-#define NXAGENT_VERSION "0.3.0"
+#define NXAGENT_VERSION "0.3.2"
 #define NXAGENT_PORT 6200
 #define NXAGENT_PROGRAM_ID 0x4200000000004E58ULL
 #define NXAGENT_DIR "sdmc:/config/nxagent"

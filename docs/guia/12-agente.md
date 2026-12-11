@@ -57,7 +57,7 @@ O `update` (ou o `restart`) faz o takeover e manda o `nxagent-restart.nro` pelo 
 | `ps`, `app` | processos (pid, program id) e o aplicativo aberto |
 | `close` | fecha o aplicativo como uma pessoa: HOME, X, A |
 | `killapp`, `kill <pid>` | encerra à força (`pmshellTerminateProcess`). Com o aplicativo, o sistema mostra "o software foi fechado porque ocorreu um erro" |
-| `apps`, `uninstall <id>` | títulos instalados (id, versão, nome) e desinstalação (`nsDeleteApplicationCompletely`) |
+| `apps`, `uninstall <id>` | títulos instalados (id, versão, nome, publicadora) e desinstalação (`nsDeleteApplicationCompletely`) |
 | `install arq.nsp [--nand]` | instala um NSP, enviado em fluxo: nada passa pelo SD, então um NSP acima de 4 GB serve. ~4,3 MB/s pelo Wi-Fi |
 | `installfile /caminho.nsp` | instala um NSP que já está no SD |
 | `launch [--right N]` | abre o ícone da tela inicial (o primeiro é o último instalado ou jogado) e confirma o usuário |
@@ -119,8 +119,11 @@ py nxagent/nxagent.py close
 
 ## USB
 
-**Estado:** o console já se apresenta como 057E:3000 com `usb on`; o tráfego pelo cabo ainda não foi testado, porque falta o driver WinUSB no PC.
+**Estado (v0.3.2):** testado. 32 MB vão e voltam idênticos, a ~5,7 MB/s na subida e ~14 MB/s na descida (contando a partida do Python). Um envio interrompido no meio libera o agente em ~15 s, e o próximo `--usb` reconecta sozinho em ~25 s.
 
 - **No console:** `usb on`. O agente abre o `usbComms` da libnx (VID 057E, PID 3000, um par bulk) numa thread própria, e o `usb.flag` o religa a cada boot. Enquanto ele segura o `usb:ds`, o MTP do DBI e do sphaira não funcionam. `usb off` apaga o flag e vale a partir do próximo `restart`.
-- **No PC:** `py -m pip install pyusb libusb-package`, e uma vez o driver WinUSB para "Nintendo Switch" (057E:3000) pelo Zadig. Sem driver, o Gerenciador de Dispositivos mostra o console com erro.
-- **Pacotes de 512 bytes:** uma transferência com tamanho múltiplo de 512 termina sem pacote curto, e o outro lado espera mais dados. Os dois lados quebram esses envios em dois (`n-1` e `1`).
+- **No PC:** `py -m pip install pyusb libusb-package`, e uma vez o driver WinUSB para "Nintendo Switch" (057E:3000) pelo Zadig (`github.com/pbatard/libwdi/releases`, assinado pela Akeo). Sem driver, o Gerenciador de Dispositivos mostra o console com erro. Um `zadig.ini` ao lado do executável com `list_all = true` e `default_driver = 0` deixa a escolha pronta; a instalação pede administrador.
+- **Pacotes de 512 bytes:** uma transferência com tamanho múltiplo de 512 termina sem pacote curto, e o outro lado espera mais dados. Os dois lados encurtam esses envios em um byte.
+- **Não use o `usbCommsRead`/`usbCommsWrite` síncrono com buffer qualquer.** Com um buffer fora do alinhamento de página, a libnx passa por uma página intermediária, e a primeira transferência tem `0x1000` menos o desalinhamento (`0xFF0`, por exemplo). Esse tamanho não é múltiplo de 512: o pacote cheio do PC transborda, e o endpoint morre. O `INFO` passava, mas um `PUT` grande travava tudo. Além disso, as versões síncronas esperam para sempre. O agente usa `usbCommsReadAsync`/`WriteAsync` sobre um buffer de 64 KB alinhado à página, com prazo de 15 s.
+- **Um comando cortado no meio engole o que vem depois.** No USB não há conexão para cair: um `PUT` interrompido continua esperando bytes, e o `HELLO` seguinte vira conteúdo do arquivo. O agente desiste depois de 15 s sem dados. O cliente manda um `HELLO` e, sem resposta, fica 17 s calado antes de tentar de novo, porque falar nesse meio-tempo manteria o comando vivo.
+- **Um transporte preso trava o outro.** Os comandos têm uma trava única: a thread USB parada no meio de um `PUT` deixa a rede esperando. Foi o que exigiu um reboot antes da v0.3.1.

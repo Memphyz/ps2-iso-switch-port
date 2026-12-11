@@ -119,7 +119,7 @@ void cmd_kill(Conn* c, int argc, char** argv) {
         reply_ok(c, NULL, 0);
 }
 
-// APPS: installed titles, "id<TAB>version<TAB>name".
+// APPS: installed titles, "id<TAB>version<TAB>name<TAB>publisher".
 void cmd_apps(Conn* c, int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -142,18 +142,20 @@ void cmd_apps(Conn* c, int argc, char** argv) {
             u64 id = records[i].application_id;
             u64 size = 0;
             const char* name = "";
+            const char* author = "";
             const char* version = "";
             if (R_SUCCEEDED(nsGetApplicationControlData(NsApplicationControlSource_Storage, id,
                                                          control, sizeof(*control), &size))) {
                 for (int l = 0; l < 16; l++) {
                     if (control->nacp.lang[l].name[0]) {
                         name = control->nacp.lang[l].name;
+                        author = control->nacp.lang[l].author;
                         break;
                     }
                 }
                 version = control->nacp.display_version;
             }
-            buf_printf(&b, "%016llX\t%.16s\t%s\n", (unsigned long long)id, version, name);
+            buf_printf(&b, "%016llX\t%.16s\t%s\t%s\n", (unsigned long long)id, version, name, author);
         }
         offset += got;
     }

@@ -126,13 +126,34 @@ class Agent:
         self.login(key if key is not None else load_key())
 
     def login(self, key):
+        greet = ""
         if self.usb:
-            self._send(b"HELLO\n")
-        self.link.settimeout(5)
-        try:
-            greet = self._readline()
-        except (socket.timeout, OSError):
-            greet = ""  # 0.1/0.2 agents send nothing: no login
+            # A command cut short on the console swallows what comes next
+            # and gives up after 15 s without data. So: one HELLO, and if it
+            # goes unanswered, 17 s of silence before the next one (talking
+            # meanwhile would keep that command alive).
+            deadline = time.time() + 45
+            self.link.settimeout(3)
+            while not greet.startswith("NXAGENT") and time.time() < deadline:
+                self._send(b"\nHELLO\n")
+                try:
+                    greet = self._readline()
+                except (socket.timeout, OSError):
+                    self.buf = b""
+                    time.sleep(17)
+                    try:  # what the aborted command answered, if anything
+                        while True:
+                            self.link.recv(1 << 16)
+                    except (socket.timeout, OSError):
+                        pass
+            if not greet.startswith("NXAGENT"):
+                raise AgentError("o agente não respondeu pelo USB")
+        else:
+            self.link.settimeout(5)
+            try:
+                greet = self._readline()
+            except (socket.timeout, OSError):
+                greet = ""  # 0.1/0.2 agents send nothing: no login
         self.link.settimeout(30)
         self.version = None
         if not greet:

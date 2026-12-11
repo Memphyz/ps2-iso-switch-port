@@ -425,21 +425,74 @@ static void tcp_server(void) {
 // Holding usb:ds keeps other homebrew (DBI's MTP) off the port, so it is
 // opt-in: USB on writes usb.flag.
 
+// libnx's synchronous usbComms reads through a bounce page when the buffer is
+// not page-aligned, and its first transfer is then 0x1000 minus the
+// misalignment: not a whole number of 512-byte packets, so a full packet
+// from the PC overflows it and the endpoint is dead. It also waits forever.
+// So: one page-aligned staging buffer, transfers in multiples of 512, and
+// async URBs with a deadline. A URB still pending after a timeout is waited
+// for again on the next call instead of being posted twice.
+#define USB_XFER 0x10000
+// Short: the PC sends a command's bytes back to back, so a 15 s gap means
+// it is gone. An idle link just loops back into serve().
+#define USB_TIMEOUT_NS (15ULL * 1000000000ULL)
+
+static u8 g_usb_in[USB_XFER] __attribute__((aligned(0x1000)));
+static u8 g_usb_out[USB_XFER] __attribute__((aligned(0x1000)));
+static size_t g_usb_in_pos, g_usb_in_len;
+static bool g_usb_read_pending, g_usb_write_pending;
+static u32 g_usb_read_urb, g_usb_write_urb;
+
 static int usb_read(Conn* c, void* buf, size_t max) {
     (void)c;
-    size_t r = usbCommsRead(buf, max);
-    return r ? (int)r : -1;
+    if (g_usb_in_pos == g_usb_in_len) {
+        if (!g_usb_read_pending) {
+            Result rc = usbCommsReadAsync(g_usb_in, USB_XFER, &g_usb_read_urb, 0);
+            if (R_FAILED(rc)) {
+                svcSleepThread(1000000000ULL);  // not configured yet
+                return -1;
+            }
+            g_usb_read_pending = true;
+        }
+        Event* ev = usbCommsGetReadCompletionEvent(0);
+        if (R_FAILED(eventWait(ev, USB_TIMEOUT_NS))) return -1;  // still pending
+        u32 got = 0;
+        Result rc = usbCommsGetReadResult(g_usb_read_urb, &got, 0);
+        g_usb_read_pending = false;
+        if (R_FAILED(rc) || got == 0) return -1;
+        g_usb_in_pos = 0;
+        g_usb_in_len = got > USB_XFER ? USB_XFER : got;
+    }
+    size_t take = g_usb_in_len - g_usb_in_pos;
+    if (take > max) take = max;
+    memcpy(buf, g_usb_in + g_usb_in_pos, take);
+    g_usb_in_pos += take;
+    return (int)take;
 }
 
-// A transfer whose size is a multiple of the 512-byte packet ends without a
-// short packet, and the PC's read would wait for more: split it.
+static bool usb_write_wait(void) {
+    Event* ev = usbCommsGetWriteCompletionEvent(0);
+    if (R_FAILED(eventWait(ev, USB_TIMEOUT_NS))) return false;  // PC stopped reading
+    u32 sent = 0;
+    Result rc = usbCommsGetWriteResult(g_usb_write_urb, &sent, 0);
+    g_usb_write_pending = false;
+    return R_SUCCEEDED(rc);
+}
+
+// A transfer whose size is a multiple of 512 ends without a short packet,
+// and the PC's read would wait for more: those end one byte early.
 static bool usb_write(Conn* c, const void* buf, size_t n) {
     (void)c;
     const u8* p = buf;
+    if (g_usb_write_pending && !usb_write_wait()) return false;
     while (n) {
-        size_t take = n > 0xFFFF ? 0xFFFF : n;  // 0xFFFF % 512 != 0
+        size_t take = n > USB_XFER - 1 ? USB_XFER - 1 : n;
         if (take % 512 == 0) take--;
-        if (usbCommsWrite(p, take) != take) return false;
+        memcpy(g_usb_out, p, take);
+        Result rc = usbCommsWriteAsync(g_usb_out, take, &g_usb_write_urb, 0);
+        if (R_FAILED(rc)) return false;
+        g_usb_write_pending = true;
+        if (!usb_write_wait()) return false;
         p += take;
         n -= take;
     }
@@ -466,8 +519,8 @@ static void usb_main(void* arg) {
     snprintf(c->peer, sizeof(c->peer), "usb");
     for (;;) {
         c->rpos = c->rlen = 0;
+        g_usb_in_pos = g_usb_in_len = 0;
         serve(c, false);
-        svcSleepThread(500000000ULL);
     }
 }
 
