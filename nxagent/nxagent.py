@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""PC side of nxagent: drives the console over TCP (docs/guia/12-agente.md).
+"""PC side of nxagent: drives the console over TCP or USB (docs/guia/12-agente.md).
 
 Host: --host, else NXAGENT_HOST, else the first line of nxagent/host.txt.
+Key: NXAGENT_KEY, else nxagent/key.txt (64 hex digits, same as the console's
+sdmc:/config/nxagent/key).
 """
 
 import argparse
 import ftplib
+import hashlib
+import hmac
 import io
 import os
+import secrets
 import socket
 import sys
 import time
@@ -19,50 +24,173 @@ NETLOADER_PORT = 28280
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 NSP_BUILD = REPO / "build" / "nxagent" / "nxagent.nsp"
+RESTART_NRO = REPO / "build" / "nxagent-restart" / "nxagent-restart.nro"
+KEY_FILE = HERE / "key.txt"
 CONTENTS = f"sdmc:/atmosphere/contents/{PROGRAM_ID}"
+CONSOLE_KEY = "sdmc:/config/nxagent/key"
+CONSOLE_ALLOW = "sdmc:/config/nxagent/allow"
 
 
 class AgentError(Exception):
     pass
 
 
-class Agent:
-    def __init__(self, host, port=PORT, timeout=30.0):
-        self.host = host
+def load_key():
+    text = os.environ.get("NXAGENT_KEY")
+    if not text and KEY_FILE.exists():
+        text = KEY_FILE.read_text().strip()
+    if not text:
+        return None
+    key = bytes.fromhex(text.strip())
+    if len(key) != 32:
+        sys.exit("a chave precisa ter 64 dígitos hex")
+    return key
+
+
+class TcpLink:
+    def __init__(self, host, port, timeout):
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.rfile = self.sock.makefile("rb")
+
+    def send(self, data):
+        self.sock.sendall(data)
+
+    def recv(self, n):
+        return self.sock.recv(n)
+
+    def settimeout(self, t):
+        self.sock.settimeout(t)
 
     def close(self):
-        self.rfile.close()
         self.sock.close()
+
+
+class UsbLink:
+    """libnx usbComms: VID 057E, PID 3000, one bulk in/out pair. Needs pyusb
+    and a WinUSB/libusbK driver on the device (Zadig)."""
+
+    def __init__(self, timeout):
+        try:
+            import usb.core
+            import usb.util
+        except ImportError:
+            sys.exit("USB precisa do pyusb: py -m pip install pyusb libusb-package")
+        backend = None
+        try:
+            import libusb_package
+            backend = libusb_package.get_libusb1_backend()
+        except ImportError:
+            pass
+        dev = usb.core.find(idVendor=0x057E, idProduct=0x3000, backend=backend)
+        if dev is None:
+            sys.exit("console não encontrado no USB (cabo, 'usb on', driver WinUSB?)")
+        dev.set_configuration()
+        intf = dev.get_active_configuration()[(0, 0)]
+        out = usb.util.find_descriptor(intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT)
+        inp = usb.util.find_descriptor(intf, custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN)
+        self.dev, self.out, self.inp = dev, out, inp
+        self.timeout_ms = int(timeout * 1000)
+
+    def send(self, data):
+        # A transfer of a whole number of 512-byte packets has no short
+        # packet to end it, and the console's read would wait: split it.
+        view = memoryview(data)
+        while len(view):
+            take = min(len(view), 0xFFFF)
+            if take % 512 == 0:
+                take -= 1
+            self.out.write(view[:take], timeout=self.timeout_ms)
+            view = view[take:]
+
+    def recv(self, n):
+        import usb.core
+        try:
+            return bytes(self.inp.read(0x10000, timeout=self.timeout_ms))
+        except usb.core.USBTimeoutError:
+            raise socket.timeout("usb read timed out")
+
+    def settimeout(self, t):
+        self.timeout_ms = int((t or 3600) * 1000)
+
+    def close(self):
+        import usb.util
+        usb.util.dispose_resources(self.dev)
+
+
+class Agent:
+    def __init__(self, host, port=PORT, timeout=30.0, usb=False, key=None):
+        self.host = host
+        self.link = UsbLink(timeout) if usb else TcpLink(host, port, timeout)
+        self.buf = b""
+        self.usb = usb
+        self.login(key if key is not None else load_key())
+
+    def login(self, key):
+        if self.usb:
+            self._send(b"HELLO\n")
+        self.link.settimeout(5)
+        try:
+            greet = self._readline()
+        except (socket.timeout, OSError):
+            greet = ""  # 0.1/0.2 agents send nothing: no login
+        self.link.settimeout(30)
+        self.version = None
+        if not greet:
+            return
+        parts = greet.split("\t")
+        if parts[0] != "NXAGENT" or len(parts) < 3:
+            raise AgentError(f"resposta inesperada: {greet!r}")
+        self.version = parts[1]
+        if key is None:
+            raise AgentError("o agente pede login e não há chave (nxagent/key.txt ou NXAGENT_KEY)")
+        mac = hmac.new(key, bytes.fromhex(parts[2]), hashlib.sha256).hexdigest()
+        self._send(f"AUTH\t{mac}\n".encode())
+        self._read_reply()
+
+    def close(self):
+        self.link.close()
+
+    def _send(self, data):
+        self.link.send(data)
+
+    def _fill(self):
+        chunk = self.link.recv(1 << 16)
+        if not chunk:
+            raise AgentError("connection closed")
+        self.buf += chunk
+
+    def _readline(self):
+        while b"\n" not in self.buf:
+            self._fill()
+        line, _, self.buf = self.buf.partition(b"\n")
+        return line.decode(errors="replace").rstrip("\r")
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            self._fill()
+        data, self.buf = self.buf[:n], self.buf[n:]
+        return data
 
     def _send_line(self, *fields):
         for f in fields:
             if "\t" in str(f) or "\n" in str(f):
                 raise AgentError(f"tab or newline in argument: {f!r}")
-        self.sock.sendall(("\t".join(str(f) for f in fields) + "\n").encode())
+        self._send(("\t".join(str(f) for f in fields) + "\n").encode())
 
     def _read_reply(self, sink=None, progress=None):
-        head = self.rfile.readline()
-        if not head:
-            raise AgentError("connection closed")
-        head = head.decode(errors="replace").rstrip("\n")
+        head = self._readline()
         if head.startswith("ERR"):
             raise AgentError(head[4:])
         if not head.startswith("OK "):
             raise AgentError(f"bad reply: {head!r}")
         size = int(head[3:])
         if sink is None:
-            data = self.rfile.read(size)
-            if len(data) != size:
-                raise AgentError("short reply")
-            return data
+            return self._read(size)
         left = size
         while left:
-            chunk = self.rfile.read(min(left, 1 << 16))
-            if not chunk:
-                raise AgentError("short reply")
+            if not self.buf:
+                self._fill()
+            chunk, self.buf = self.buf[:left], self.buf[left:]
             sink.write(chunk)
             left -= len(chunk)
             if progress:
@@ -76,25 +204,38 @@ class Agent:
     def text(self, *fields):
         return self.call(*fields).decode(errors="replace")
 
-    def put(self, local, remote, progress=None):
+    def _stream_file(self, local, progress):
         size = os.path.getsize(local)
-        self._send_line("PUT", remote, size)
         sent = 0
         with open(local, "rb") as f:
             while True:
-                chunk = f.read(1 << 16)
+                chunk = f.read(1 << 18)
                 if not chunk:
                     break
-                self.sock.sendall(chunk)
+                self._send(chunk)
                 sent += len(chunk)
                 if progress:
                     progress(sent, size)
+
+    def put(self, local, remote, progress=None):
+        self._send_line("PUT", remote, os.path.getsize(local))
+        self._stream_file(local, progress)
         return self._read_reply()
 
     def put_bytes(self, data, remote):
         self._send_line("PUT", remote, len(data))
-        self.sock.sendall(data)
+        self._send(data)
         return self._read_reply()
+
+    def install(self, local, storage="sd", progress=None):
+        self._send_line("INSTALL", os.path.getsize(local), storage)
+        self._stream_file(local, progress)
+        # The CNMT and records are written after the last byte.
+        self.link.settimeout(300)
+        try:
+            return self._read_reply()
+        finally:
+            self.link.settimeout(30)
 
 
 def resolve_host(arg):
@@ -373,6 +514,24 @@ def takeover(a, host, wait=8.0):
     return opened
 
 
+def c_launch(a, args):
+    """Opens the tile under the HOME menu cursor (the last installed or
+    played title comes first) as a normal app, confirming the user picker."""
+    close_app(a)
+    for _ in range(args.right):
+        a.call("PRESS", "RIGHT", 100)
+    t = time.time()
+    while time.time() - t < 15:
+        a.call("PRESS", "A", 150)
+        step = time.time()
+        while time.time() - step < 2.0:
+            if app_running(a):
+                print(a.text("APP"))
+                return
+            time.sleep(0.25)
+    sys.exit("nenhum aplicativo abriu: veja a tela com 'shot'")
+
+
 def c_takeover(a, args):
     if not takeover(a, a.host):
         sys.exit("nenhum aplicativo abriu: veja a tela com 'shot'")
@@ -480,37 +639,152 @@ def connect_netloader(a, menu_wait, limit=25.0):
     return None
 
 
-def c_run(a, args):
-    """Reopens the homebrew menu in title takeover (full memory) and sends
-    the NRO over the nxlink protocol. With -s, the NRO's stdout comes back
-    to this terminal."""
+def run_nro(a, nro, nro_args=(), stdout=False, seconds=0.0, path=None, menu_wait=8.0, detach=False):
     if not takeover(a, a.host):
         sys.exit("o title takeover não abriu nada: veja a tela com 'shot'")
-    s = connect_netloader(a, args.menu_wait)
+    s = connect_netloader(a, menu_wait)
     if not s:
         sys.exit("nenhum netloader na porta 28280")
+    if detach:
+        # The virtual controller's work memory belongs to the agent: hid
+        # must let go of it before the agent process is killed, or hid (and
+        # with it the whole UI) hangs.
+        a.call("DETACH")
     listener = None
-    if args.stdout:
+    if stdout:
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("0.0.0.0", NXLINK_STDIO_PORT))
         listener.listen(1)
-    remote = args.path or f"/switch/{Path(args.nro).name}"
-    nxlink_send(s, args.nro, remote, args.nro_args)
-    print(f"{Path(args.nro).name} enviado e aberto", file=sys.stderr)
+    remote = path or f"/switch/{Path(nro).name}"
+    nxlink_send(s, nro, remote, list(nro_args))
+    print(f"{Path(nro).name} enviado e aberto", file=sys.stderr)
     if listener:
-        nxlink_stdout(listener, args.seconds)
+        nxlink_stdout(listener, seconds)
         listener.close()
 
 
+def c_run(a, args):
+    """Reopens the homebrew menu in title takeover (full memory) and sends
+    the NRO over the nxlink protocol. With -s, the NRO's stdout comes back
+    to this terminal."""
+    run_nro(a, args.nro, args.nro_args, args.stdout, args.seconds, args.path, args.menu_wait)
+
+
+def wait_agent(host, port, seconds=40.0):
+    t = time.time()
+    while time.time() - t < seconds:
+        try:
+            return Agent(host, port, timeout=10)
+        except (OSError, AgentError):
+            time.sleep(1.0)
+    return None
+
+
+def restart_agent(a, port):
+    """Runs nxagent-restart.nro: it stops the agent and starts the ExeFS on
+    the SD card. Then closes the homebrew menu left open."""
+    if not RESTART_NRO.exists():
+        sys.exit(f"falta {RESTART_NRO}: compile nxagent/restart")
+    host = a.host
+    run_nro(a, str(RESTART_NRO), stdout=True, seconds=15, path="/switch/nxagent/nxagent-restart.nro",
+            detach=True)
+    time.sleep(1.0)
+    b = wait_agent(host, port)
+    if not b:
+        sys.exit("o agente não voltou: veja sdmc:/config/nxagent/agent.log pelo FTP")
+    close_app(b)
+    print(f"agente {b.version or '(sem login)'} no ar")
+    return b
+
+
 def c_update(a, args):
-    """Sends a new build of the agent; it runs from the next boot."""
+    """Sends a new build of the agent and restarts it (no reboot)."""
     nsp = Path(args.nsp) if args.nsp else NSP_BUILD
     a.put(str(nsp), f"{CONTENTS}/exefs.nsp")
     a.put_bytes(b"", f"{CONTENTS}/flags/boot2.flag")
-    print(f"{nsp.name} enviado. Reinicie (reboot) para carregar.")
+    print(f"{nsp.name} enviado")
     if args.reboot:
         a.call("REBOOT")
+        return
+    if not args.no_restart:
+        restart_agent(a, args.port).close()
+
+
+def c_restart(a, args):
+    restart_agent(a, args.port).close()
+
+
+def c_rekey(a, args):
+    """New random key: written to the console, then to nxagent/key.txt (the
+    old one kept as key.txt.old), then the agent restarts to load it."""
+    key = secrets.token_hex(32)
+    a.put_bytes((key + "\n").encode(), CONSOLE_KEY)
+    if KEY_FILE.exists():
+        KEY_FILE.replace(KEY_FILE.with_suffix(".txt.old"))
+    KEY_FILE.write_text(key + "\n")
+    print(f"chave nova em {KEY_FILE} e {CONSOLE_KEY}")
+    if not args.no_restart:
+        restart_agent(a, args.port).close()
+
+
+def local_ip_for(host):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect((host, 9))
+        return s.getsockname()[0]
+
+
+def ip_in(ip, rule):
+    import ipaddress
+    try:
+        return ipaddress.ip_address(ip) in ipaddress.ip_network(rule, strict=False)
+    except ValueError:
+        return False
+
+
+def c_allow(a, args):
+    """allow: who may connect over the network (read on every connection)."""
+    if args.action == "show":
+        try:
+            print(a.text("GET", CONSOLE_ALLOW), end="")
+        except AgentError:
+            print("(sem lista: qualquer endereço pode tentar o login)")
+        return
+    if args.action == "clear":
+        try:
+            a.call("RM", CONSOLE_ALLOW)
+        except AgentError:
+            pass
+        print("lista removida: qualquer endereço pode tentar o login")
+        return
+    if not args.rules:
+        sys.exit("allow set precisa de endereços ou redes (ex.: 192.168.15.0/24)")
+    me = local_ip_for(a.host)
+    if not any(ip_in(me, r) for r in args.rules) and not args.force:
+        sys.exit(f"este PC ({me}) ficaria de fora; inclua-o ou use --force")
+    a.put_bytes(("\n".join(args.rules) + "\n").encode(), CONSOLE_ALLOW)
+    print("permitidos: " + ", ".join(args.rules))
+
+
+def c_usb(a, args):
+    print(a.text("USB", args.state))
+
+
+def c_install(a, args):
+    """Streams a NSP into the console (nothing staged on the SD card)."""
+    t = time.time()
+    out = a.install(args.nsp, "nand" if args.nand else "sd", progress=progress_bar)
+    size = os.path.getsize(args.nsp)
+    print(f"instalado em {time.time() - t:.0f} s ({size / max(time.time() - t, 1e-3) / 1048576:.1f} MB/s)")
+    for line in out.decode().splitlines():
+        tid, ver, kind, count = line.split("\t")
+        print(f"  {tid}  v{ver}  {kind}  {count} conteúdos")
+
+
+def c_installfile(a, args):
+    a.link.settimeout(3600)
+    out = a.text("INSTALLFILE", sd(args.path), "nand" if args.nand else "sd")
+    print(out, end="")
 
 
 def c_bootstrap(host, args):
@@ -528,14 +802,24 @@ def c_bootstrap(host, args):
     with open(nsp, "rb") as f:
         ftp.storbinary(f"STOR {base}/exefs.nsp", f)
     ftp.storbinary(f"STOR {base}/flags/boot2.flag", io.BytesIO(b""))
+    # The login key: made here, so the PC has it before the agent first runs.
+    if not KEY_FILE.exists():
+        KEY_FILE.write_text(secrets.token_hex(32) + "\n")
+    for d in ("/config", "/config/nxagent"):
+        try:
+            ftp.mkd(d)
+        except ftplib.error_perm:
+            pass
+    ftp.storbinary("STOR /config/nxagent/key", io.BytesIO(KEY_FILE.read_bytes()))
     ftp.quit()
-    print(f"instalado em sdmc:{base}. Reinicie o console para o agente subir.")
+    print(f"instalado em sdmc:{base}, chave em {KEY_FILE}. Reinicie o console para o agente subir.")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--host")
     p.add_argument("--port", type=int, default=PORT)
+    p.add_argument("--usb", action="store_true", help="falar pelo cabo USB em vez da rede")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add(name, fn, help_text):
@@ -588,6 +872,8 @@ def main():
     s.add_argument("--bytes", type=int, default=4096)
     s.add_argument("--interval", type=float, default=0.5)
     s.add_argument("--seconds", type=float, default=0)
+    s = add("launch", c_launch, "abrir o jogo selecionado na tela inicial (o 1o é o último instalado/jogado)")
+    s.add_argument("--right", type=int, default=0, help="ícones à direita do primeiro")
     add("takeover", c_takeover, "abrir o hbmenu como aplicativo (segurando R no último jogo)")
     s = add("run", c_run, "abrir um NRO como aplicativo via hbmenu + nxlink")
     s.add_argument("nro")
@@ -596,9 +882,24 @@ def main():
     s.add_argument("-p", "--path", help="onde o hbmenu grava o NRO (ex.: /switch/jogo/jogo.nro)")
     s.add_argument("--menu-wait", type=float, default=8.0, help="s até apertar Y (hbmenu clássico)")
     s.add_argument("--seconds", type=float, default=0, help="parar de ler o stdout depois de N s")
-    s = add("update", c_update, "enviar uma build nova do agente")
+    s = add("update", c_update, "enviar uma build nova do agente e reiniciá-lo")
     s.add_argument("--nsp")
-    s.add_argument("--reboot", action="store_true")
+    s.add_argument("--reboot", action="store_true", help="reiniciar o console em vez do agente")
+    s.add_argument("--no-restart", action="store_true")
+    add("restart", c_restart, "reiniciar o agente (sem reiniciar o console)")
+    s = add("rekey", c_rekey, "gerar uma chave de login nova")
+    s.add_argument("--no-restart", action="store_true")
+    s = add("allow", c_allow, "quem pode conectar pela rede: show, set <ip|rede>..., clear")
+    s.add_argument("action", choices=["show", "set", "clear"])
+    s.add_argument("rules", nargs="*")
+    s.add_argument("--force", action="store_true")
+    add("usb", c_usb, "transporte USB: on, off, status").add_argument("state", choices=["on", "off", "status"])
+    s = add("install", c_install, "instalar um NSP (enviado direto, sem passar pelo SD)")
+    s.add_argument("nsp")
+    s.add_argument("--nand", action="store_true", help="na memória interna, em vez do SD")
+    s = add("installfile", c_installfile, "instalar um NSP que já está no SD")
+    s.add_argument("path")
+    s.add_argument("--nand", action="store_true")
     s = add("bootstrap", None, "primeira instalação pelo FTP do DBI")
     s.add_argument("--nsp")
     s.add_argument("--ftp-port", type=int, default=5000)
@@ -609,9 +910,11 @@ def main():
         c_bootstrap(host, args)
         return
     try:
-        a = Agent(host, args.port)
+        a = Agent(host, args.port, usb=args.usb)
     except OSError as e:
         sys.exit(f"sem conexão com o agente em {host}:{args.port}: {e}")
+    except AgentError as e:
+        sys.exit(f"login: {e}")
     try:
         args.fn(a, args)
     except AgentError as e:

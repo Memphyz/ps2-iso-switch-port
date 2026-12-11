@@ -29,3 +29,5 @@ build/
 # nxagent: the console address, per machine
 nxagent/host.txt
 __pycache__/
+nxagent/key.txt
+nxagent/key.txt.old

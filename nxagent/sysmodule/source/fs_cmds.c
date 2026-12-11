@@ -25,11 +25,11 @@ static FsFileSystem* device_fs(const char* path, const char** rest) {
     return fsdevGetDeviceFileSystem(dev);
 }
 
-void cmd_ls(int fd, int argc, char** argv) {
+void cmd_ls(Conn* c, int argc, char** argv) {
     (void)argc;
     DIR* d = opendir(argv[1]);
     if (!d) {
-        reply_err(fd, errno_result(), "opendir %s: %s", argv[1], strerror(errno));
+        reply_err(c, errno_result(), "opendir %s: %s", argv[1], strerror(errno));
         return;
     }
     Buf b = {0};
@@ -48,34 +48,34 @@ void cmd_ls(int fd, int argc, char** argv) {
         }
     }
     closedir(d);
-    reply_buf(fd, &b);
+    reply_buf(c, &b);
 }
 
-void cmd_stat(int fd, int argc, char** argv) {
+void cmd_stat(Conn* c, int argc, char** argv) {
     (void)argc;
     struct stat st;
     if (stat(argv[1], &st) != 0) {
-        reply_err(fd, errno_result(), "stat %s: %s", argv[1], strerror(errno));
+        reply_err(c, errno_result(), "stat %s: %s", argv[1], strerror(errno));
         return;
     }
     if (S_ISDIR(st.st_mode))
-        reply_text(fd, "d\t0");
+        reply_text(c, "d\t0");
     else
-        reply_text(fd, "f\t%lld", (long long)st.st_size);
+        reply_text(c, "f\t%lld", (long long)st.st_size);
 }
 
 // GET path [offset [length]]: offset past the end gives an empty reply, so
 // a client can poll a growing log.
-void cmd_get(int fd, int argc, char** argv) {
+void cmd_get(Conn* c, int argc, char** argv) {
     FILE* f = fopen(argv[1], "rb");
     if (!f) {
-        reply_err(fd, errno_result(), "open %s: %s", argv[1], strerror(errno));
+        reply_err(c, errno_result(), "open %s: %s", argv[1], strerror(errno));
         return;
     }
     struct stat st;
     if (fstat(fileno(f), &st) != 0) {
         fclose(f);
-        reply_err(fd, errno_result(), "stat %s", argv[1]);
+        reply_err(c, errno_result(), "stat %s", argv[1]);
         return;
     }
     u64 size = (u64)st.st_size;
@@ -88,23 +88,23 @@ void cmd_get(int fd, int argc, char** argv) {
     }
     if (off && fseeko(f, (off_t)off, SEEK_SET) != 0) {
         fclose(f);
-        reply_err(fd, errno_result(), "seek %s", argv[1]);
+        reply_err(c, errno_result(), "seek %s", argv[1]);
         return;
     }
     void* chunk = malloc(NXAGENT_IO_CHUNK);
     if (!chunk) {
         fclose(f);
-        reply_err(fd, 0, "out of memory");
+        reply_err(c, 0, "out of memory");
         return;
     }
     // From here the header is out: a short read pads with zeros so the
     // stream stays in sync, and the client sees a size mismatch in content.
-    if (reply_header(fd, len)) {
+    if (reply_header(c, len)) {
         while (len) {
             size_t want = len < NXAGENT_IO_CHUNK ? (size_t)len : NXAGENT_IO_CHUNK;
             size_t got = fread(chunk, 1, want, f);
             if (got < want) memset((u8*)chunk + got, 0, want - got);
-            if (!net_send_all(fd, chunk, want)) break;
+            if (!conn_send_all(c, chunk, want)) break;
             len -= want;
         }
     }
@@ -132,7 +132,7 @@ static int mkdir_p(const char* path) {
 
 // PUT path size, then size raw bytes. Written to path.nxpart and renamed on
 // success; the parent folders are created. The payload is always drained.
-void cmd_put(int fd, int argc, char** argv) {
+void cmd_put(Conn* c, int argc, char** argv) {
     (void)argc;
     u64 size = strtoull(argv[2], NULL, 0);
     char part[FS_MAX_PATH * 2];
@@ -157,7 +157,7 @@ void cmd_put(int fd, int argc, char** argv) {
         u8 small[512];
         void* dst = chunk ? chunk : small;
         if (!chunk && want > sizeof(small)) want = sizeof(small);
-        if (!net_recv_all(fd, dst, want)) {
+        if (!conn_recv_all(c, dst, want)) {
             link_ok = false;
             break;
         }
@@ -171,70 +171,70 @@ void cmd_put(int fd, int argc, char** argv) {
         return;  // the peer is gone: nobody to answer
     }
     if (!f) {
-        reply_err(fd, MAKERESULT(Module_Libnx, 1000 + open_errno), "open %s: %s", part,
+        reply_err(c, MAKERESULT(Module_Libnx, 1000 + open_errno), "open %s: %s", part,
                   strerror(open_errno));
         return;
     }
     if (!write_ok) {
         remove(part);
-        reply_err(fd, 0, "write %s failed (card full?)", part);
+        reply_err(c, 0, "write %s failed (card full?)", part);
         return;
     }
     remove(argv[1]);
     if (rename(part, argv[1]) != 0) {
-        reply_err(fd, errno_result(), "rename to %s: %s", argv[1], strerror(errno));
+        reply_err(c, errno_result(), "rename to %s: %s", argv[1], strerror(errno));
         return;
     }
-    reply_text(fd, "%llu", (unsigned long long)size);
+    reply_text(c, "%llu", (unsigned long long)size);
 }
 
-void cmd_rm(int fd, int argc, char** argv) {
+void cmd_rm(Conn* c, int argc, char** argv) {
     (void)argc;
     struct stat st;
     if (stat(argv[1], &st) != 0) {
-        reply_err(fd, errno_result(), "stat %s: %s", argv[1], strerror(errno));
+        reply_err(c, errno_result(), "stat %s: %s", argv[1], strerror(errno));
         return;
     }
     if (!S_ISDIR(st.st_mode)) {
         if (remove(argv[1]) != 0)
-            reply_err(fd, errno_result(), "remove %s: %s", argv[1], strerror(errno));
+            reply_err(c, errno_result(), "remove %s: %s", argv[1], strerror(errno));
         else
-            reply_ok(fd, NULL, 0);
+            reply_ok(c, NULL, 0);
         return;
     }
     const char* rest;
     FsFileSystem* fs = device_fs(argv[1], &rest);
     if (!fs) {
-        reply_err(fd, 0, "no device in %s", argv[1]);
+        reply_err(c, 0, "no device in %s", argv[1]);
         return;
     }
     char path[FS_MAX_PATH] = {0};
     snprintf(path, sizeof(path), "%s", rest);
     Result rc = fsFsDeleteDirectoryRecursively(fs, path);
     if (R_FAILED(rc))
-        reply_err(fd, rc, "delete %s", argv[1]);
+        reply_err(c, rc, "delete %s", argv[1]);
     else
-        reply_ok(fd, NULL, 0);
+        reply_ok(c, NULL, 0);
 }
 
-void cmd_mkdir(int fd, int argc, char** argv) {
+void cmd_mkdir(Conn* c, int argc, char** argv) {
     (void)argc;
     if (mkdir_p(argv[1]) != 0)
-        reply_err(fd, errno_result(), "mkdir %s: %s", argv[1], strerror(errno));
+        reply_err(c, errno_result(), "mkdir %s: %s", argv[1], strerror(errno));
     else
-        reply_ok(fd, NULL, 0);
+        reply_ok(c, NULL, 0);
 }
 
-void cmd_mv(int fd, int argc, char** argv) {
+void cmd_mv(Conn* c, int argc, char** argv) {
     (void)argc;
     if (rename(argv[1], argv[2]) != 0)
-        reply_err(fd, errno_result(), "rename %s: %s", argv[1], strerror(errno));
+        reply_err(c, errno_result(), "rename %s: %s", argv[1], strerror(errno));
     else
-        reply_ok(fd, NULL, 0);
+        reply_ok(c, NULL, 0);
 }
 
 // DF device: free and total bytes.
-void cmd_df(int fd, int argc, char** argv) {
+void cmd_df(Conn* c, int argc, char** argv) {
     (void)argc;
     char dev[40];
     snprintf(dev, sizeof(dev), "%s", argv[1]);
@@ -242,13 +242,13 @@ void cmd_df(int fd, int argc, char** argv) {
     if (colon) *colon = '\0';
     FsFileSystem* fs = fsdevGetDeviceFileSystem(dev);
     if (!fs) {
-        reply_err(fd, 0, "no device %s", dev);
+        reply_err(c, 0, "no device %s", dev);
         return;
     }
     s64 free_bytes = 0, total = 0;
     fsFsGetFreeSpace(fs, "/", &free_bytes);
     fsFsGetTotalSpace(fs, "/", &total);
-    reply_text(fd, "%lld\t%lld", (long long)free_bytes, (long long)total);
+    reply_text(c, "%lld\t%lld", (long long)free_bytes, (long long)total);
 }
 
 typedef struct {
@@ -265,38 +265,38 @@ static const BisMount kBisMounts[] = {
 
 // MOUNT user|system|safe|prodinfof: the NAND partition as name:/.
 // Writes go to the real NAND (or the emuMMC, when booted from it).
-void cmd_mount(int fd, int argc, char** argv) {
+void cmd_mount(Conn* c, int argc, char** argv) {
     (void)argc;
     for (size_t i = 0; i < sizeof(kBisMounts) / sizeof(kBisMounts[0]); i++) {
         if (strcmp(argv[1], kBisMounts[i].name) != 0) continue;
         if (fsdevGetDeviceFileSystem(argv[1])) {
-            reply_ok(fd, NULL, 0);
+            reply_ok(c, NULL, 0);
             return;
         }
         FsFileSystem fs;
         Result rc = fsOpenBisFileSystem(&fs, kBisMounts[i].id, "");
         if (R_FAILED(rc)) {
-            reply_err(fd, rc, "open BIS %s", argv[1]);
+            reply_err(c, rc, "open BIS %s", argv[1]);
             return;
         }
         if (fsdevMountDevice(kBisMounts[i].name, fs) < 0) {
-            reply_err(fd, 0, "mount %s failed", argv[1]);
+            reply_err(c, 0, "mount %s failed", argv[1]);
             return;
         }
-        reply_ok(fd, NULL, 0);
+        reply_ok(c, NULL, 0);
         return;
     }
-    reply_err(fd, 0, "unknown partition %s (user, system, safe, prodinfof)", argv[1]);
+    reply_err(c, 0, "unknown partition %s (user, system, safe, prodinfof)", argv[1]);
 }
 
-void cmd_umount(int fd, int argc, char** argv) {
+void cmd_umount(Conn* c, int argc, char** argv) {
     (void)argc;
     if (strcmp(argv[1], "sdmc") == 0) {
-        reply_err(fd, 0, "sdmc stays mounted");
+        reply_err(c, 0, "sdmc stays mounted");
         return;
     }
     if (fsdevUnmountDevice(argv[1]) != 0)
-        reply_err(fd, 0, "%s is not mounted", argv[1]);
+        reply_err(c, 0, "%s is not mounted", argv[1]);
     else
-        reply_ok(fd, NULL, 0);
+        reply_ok(c, NULL, 0);
 }

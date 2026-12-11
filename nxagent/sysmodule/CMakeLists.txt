@@ -20,6 +20,8 @@ add_executable(nxagent
     source/fs_cmds.c
     source/sys_cmds.c
     source/input.c
+    source/auth.c
+    source/install.c
 )
 target_compile_options(nxagent PRIVATE -Wall -Wextra -O2 -ffunction-sections)
 target_link_options(nxagent PRIVATE -Wl,--gc-sections)

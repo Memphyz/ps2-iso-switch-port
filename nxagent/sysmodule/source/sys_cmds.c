@@ -11,7 +11,7 @@ static Result open_pmdmnt(void) { return pmdmntInitialize(); }
 static Result open_pmshell(void) { return pmshellInitialize(); }
 static Result open_ns(void) { return nsInitialize(); }
 
-void cmd_info(int fd, int argc, char** argv) {
+void cmd_info(Conn* c, int argc, char** argv) {
     (void)argc;
     (void)argv;
     Buf b = {0};
@@ -32,7 +32,7 @@ void cmd_info(int fd, int argc, char** argv) {
         splExit();
     }
 
-    if (svc_ensure(fd, "pm:dmnt", open_pmdmnt, &g_pmdmnt)) {
+    if (svc_ensure(c, "pm:dmnt", open_pmdmnt, &g_pmdmnt)) {
         u64 pid = 0, tid = 0;
         if (R_SUCCEEDED(pmdmntGetApplicationProcessId(&pid)) &&
             R_SUCCEEDED(pmdmntGetProgramId(&tid, pid)))
@@ -50,18 +50,18 @@ void cmd_info(int fd, int argc, char** argv) {
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     buf_printf(&b, "agent_mem\t%llu\t%llu\n", (unsigned long long)used,
                (unsigned long long)total);
-    reply_buf(fd, &b);
+    reply_buf(c, &b);
 }
 
-void cmd_ps(int fd, int argc, char** argv) {
+void cmd_ps(Conn* c, int argc, char** argv) {
     (void)argc;
     (void)argv;
-    if (!svc_ensure(fd, "pm:dmnt", open_pmdmnt, &g_pmdmnt)) return;
+    if (!svc_ensure(c, "pm:dmnt", open_pmdmnt, &g_pmdmnt)) return;
     static u64 pids[256];
     s32 count = 0;
     Result rc = svcGetProcessList(&count, pids, 256);
     if (R_FAILED(rc)) {
-        reply_err(fd, rc, "svcGetProcessList");
+        reply_err(c, rc, "svcGetProcessList");
         return;
     }
     u64 app = 0;
@@ -73,63 +73,63 @@ void cmd_ps(int fd, int argc, char** argv) {
         buf_printf(&b, "%llu\t%016llX\t%s\n", (unsigned long long)pids[i],
                    (unsigned long long)tid, pids[i] == app ? "app" : "");
     }
-    reply_buf(fd, &b);
+    reply_buf(c, &b);
 }
 
-void cmd_app(int fd, int argc, char** argv) {
+void cmd_app(Conn* c, int argc, char** argv) {
     (void)argc;
     (void)argv;
-    if (!svc_ensure(fd, "pm:dmnt", open_pmdmnt, &g_pmdmnt)) return;
+    if (!svc_ensure(c, "pm:dmnt", open_pmdmnt, &g_pmdmnt)) return;
     u64 pid = 0, tid = 0;
     Result rc = pmdmntGetApplicationProcessId(&pid);
     if (R_FAILED(rc)) {
-        reply_err(fd, rc, "no application running");
+        reply_err(c, rc, "no application running");
         return;
     }
     pmdmntGetProgramId(&tid, pid);
-    reply_text(fd, "%llu\t%016llX", (unsigned long long)pid, (unsigned long long)tid);
+    reply_text(c, "%llu\t%016llX", (unsigned long long)pid, (unsigned long long)tid);
 }
 
-void cmd_killapp(int fd, int argc, char** argv) {
+void cmd_killapp(Conn* c, int argc, char** argv) {
     (void)argc;
     (void)argv;
-    if (!svc_ensure(fd, "pm:dmnt", open_pmdmnt, &g_pmdmnt)) return;
-    if (!svc_ensure(fd, "pm:shell", open_pmshell, &g_pmshell)) return;
+    if (!svc_ensure(c, "pm:dmnt", open_pmdmnt, &g_pmdmnt)) return;
+    if (!svc_ensure(c, "pm:shell", open_pmshell, &g_pmshell)) return;
     u64 pid = 0;
     Result rc = pmdmntGetApplicationProcessId(&pid);
     if (R_FAILED(rc)) {
-        reply_err(fd, rc, "no application running");
+        reply_err(c, rc, "no application running");
         return;
     }
     rc = pmshellTerminateProcess(pid);
     if (R_FAILED(rc))
-        reply_err(fd, rc, "terminate %llu", (unsigned long long)pid);
+        reply_err(c, rc, "terminate %llu", (unsigned long long)pid);
     else
-        reply_text(fd, "%llu", (unsigned long long)pid);
+        reply_text(c, "%llu", (unsigned long long)pid);
 }
 
-void cmd_kill(int fd, int argc, char** argv) {
+void cmd_kill(Conn* c, int argc, char** argv) {
     (void)argc;
-    if (!svc_ensure(fd, "pm:shell", open_pmshell, &g_pmshell)) return;
+    if (!svc_ensure(c, "pm:shell", open_pmshell, &g_pmshell)) return;
     u64 pid = strtoull(argv[1], NULL, 0);
     Result rc = pmshellTerminateProcess(pid);
     if (R_FAILED(rc))
-        reply_err(fd, rc, "terminate %llu", (unsigned long long)pid);
+        reply_err(c, rc, "terminate %llu", (unsigned long long)pid);
     else
-        reply_ok(fd, NULL, 0);
+        reply_ok(c, NULL, 0);
 }
 
 // APPS: installed titles, "id<TAB>version<TAB>name".
-void cmd_apps(int fd, int argc, char** argv) {
+void cmd_apps(Conn* c, int argc, char** argv) {
     (void)argc;
     (void)argv;
-    if (!svc_ensure(fd, "ns", open_ns, &g_ns)) return;
+    if (!svc_ensure(c, "ns", open_ns, &g_ns)) return;
     NsApplicationControlData* control = malloc(sizeof(NsApplicationControlData));
     NsApplicationRecord* records = malloc(sizeof(NsApplicationRecord) * 32);
     if (!control || !records) {
         free(control);
         free(records);
-        reply_err(fd, 0, "out of memory");
+        reply_err(c, 0, "out of memory");
         return;
     }
     Buf b = {0};
@@ -159,55 +159,55 @@ void cmd_apps(int fd, int argc, char** argv) {
     }
     free(control);
     free(records);
-    reply_buf(fd, &b);
+    reply_buf(c, &b);
 }
 
-void cmd_uninstall(int fd, int argc, char** argv) {
+void cmd_uninstall(Conn* c, int argc, char** argv) {
     (void)argc;
-    if (!svc_ensure(fd, "ns", open_ns, &g_ns)) return;
+    if (!svc_ensure(c, "ns", open_ns, &g_ns)) return;
     u64 id = strtoull(argv[1], NULL, 16);
     Result rc = nsDeleteApplicationCompletely(id);
     if (R_FAILED(rc))
-        reply_err(fd, rc, "delete %016llX", (unsigned long long)id);
+        reply_err(c, rc, "delete %016llX", (unsigned long long)id);
     else
-        reply_ok(fd, NULL, 0);
+        reply_ok(c, NULL, 0);
 }
 
 // SHOT: the screen as JPEG (1280x720), what the capture button would save.
-void cmd_shot(int fd, int argc, char** argv) {
+void cmd_shot(Conn* c, int argc, char** argv) {
     (void)argc;
     (void)argv;
     // caps:sc has few sessions (sys-botbase holds one): open it per shot.
     Result rc = capsscInitialize();
     if (R_FAILED(rc)) {
-        reply_err(fd, rc, "could not open caps:sc");
+        reply_err(c, rc, "could not open caps:sc");
         return;
     }
     const size_t cap = 0x80000;
     void* jpeg = malloc(cap);
     if (!jpeg) {
         capsscExit();
-        reply_err(fd, 0, "out of memory");
+        reply_err(c, 0, "out of memory");
         return;
     }
     u64 size = 0;
     rc = capsscCaptureJpegScreenShot(&size, jpeg, cap, ViLayerStack_Default,
                                             2000000000LL);
     if (R_FAILED(rc))
-        reply_err(fd, rc, "capture");
+        reply_err(c, rc, "capture");
     else
-        reply_ok(fd, jpeg, (size_t)size);
+        reply_ok(c, jpeg, (size_t)size);
     free(jpeg);
     capsscExit();
 }
 
-static void power(int fd, bool reboot) {
+static void power(Conn* c, bool reboot) {
     Result rc = bpcInitialize();
     if (R_FAILED(rc)) {
-        reply_err(fd, rc, "could not open bpc");
+        reply_err(c, rc, "could not open bpc");
         return;
     }
-    reply_ok(fd, NULL, 0);
+    reply_ok(c, NULL, 0);
     agent_log(reboot ? "reboot" : "shutdown");
     svcSleepThread(300000000ULL);  // let the reply leave
     rc = reboot ? bpcRebootSystem() : bpcShutdownSystem();
@@ -215,14 +215,14 @@ static void power(int fd, bool reboot) {
     bpcExit();
 }
 
-void cmd_reboot(int fd, int argc, char** argv) {
+void cmd_reboot(Conn* c, int argc, char** argv) {
     (void)argc;
     (void)argv;
-    power(fd, true);
+    power(c, true);
 }
 
-void cmd_shutdown(int fd, int argc, char** argv) {
+void cmd_shutdown(Conn* c, int argc, char** argv) {
     (void)argc;
     (void)argv;
-    power(fd, false);
+    power(c, false);
 }

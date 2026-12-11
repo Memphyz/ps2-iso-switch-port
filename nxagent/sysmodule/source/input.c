@@ -53,17 +53,17 @@ static bool parse_buttons(const char* text, u64* out, char* bad, size_t bad_cap)
     return true;
 }
 
-static bool attach(int fd) {
+static bool attach(Conn* c) {
     if (g_attached) return true;
     Result rc = hiddbgInitialize();
     if (R_FAILED(rc)) {
-        reply_err(fd, rc, "could not open hid:dbg");
+        reply_err(c, rc, "could not open hid:dbg");
         return false;
     }
     rc = hiddbgAttachHdlsWorkBuffer(&g_session, g_workmem, sizeof(g_workmem));
     if (R_FAILED(rc)) {
         hiddbgExit();
-        reply_err(fd, rc, "hiddbgAttachHdlsWorkBuffer");
+        reply_err(c, rc, "hiddbgAttachHdlsWorkBuffer");
         return false;
     }
     HiddbgHdlsDeviceInfo info = {0};
@@ -77,7 +77,7 @@ static bool attach(int fd) {
     if (R_FAILED(rc)) {
         hiddbgReleaseHdlsWorkBuffer(g_session);
         hiddbgExit();
-        reply_err(fd, rc, "hiddbgAttachHdlsVirtualDevice");
+        reply_err(c, rc, "hiddbgAttachHdlsVirtualDevice");
         return false;
     }
     memset(&g_state, 0, sizeof(g_state));
@@ -95,34 +95,34 @@ static bool attach(int fd) {
 static Result push_state(void) { return hiddbgSetHdlsState(g_handle, &g_state); }
 
 // HOLD [buttons]: the buttons held from now on (none releases everything).
-void cmd_hold(int fd, int argc, char** argv) {
+void cmd_hold(Conn* c, int argc, char** argv) {
     u64 mask = 0;
     char bad[64];
     if (argc > 1 && !parse_buttons(argv[1], &mask, bad, sizeof(bad))) {
-        reply_err(fd, 0, "unknown button %s", bad);
+        reply_err(c, 0, "unknown button %s", bad);
         return;
     }
-    if (!attach(fd)) return;
+    if (!attach(c)) return;
     g_state.buttons = mask;
     Result rc = push_state();
     if (R_FAILED(rc))
-        reply_err(fd, rc, "hiddbgSetHdlsState");
+        reply_err(c, rc, "hiddbgSetHdlsState");
     else
-        reply_ok(fd, NULL, 0);
+        reply_ok(c, NULL, 0);
 }
 
 // PRESS buttons [ms=100]: added to what is held, then released. Waits 50 ms
 // after, so back-to-back presses read as separate.
-void cmd_press(int fd, int argc, char** argv) {
+void cmd_press(Conn* c, int argc, char** argv) {
     u64 mask = 0;
     char bad[64];
     if (!parse_buttons(argv[1], &mask, bad, sizeof(bad))) {
-        reply_err(fd, 0, "unknown button %s", bad);
+        reply_err(c, 0, "unknown button %s", bad);
         return;
     }
     u64 ms = argc > 2 ? strtoull(argv[2], NULL, 0) : 100;
     if (ms > 30000) ms = 30000;
-    if (!attach(fd)) return;
+    if (!attach(c)) return;
     u64 before = g_state.buttons;
     g_state.buttons = before | mask;
     Result rc = push_state();
@@ -131,35 +131,35 @@ void cmd_press(int fd, int argc, char** argv) {
     push_state();
     svcSleepThread(50000000ULL);
     if (R_FAILED(rc))
-        reply_err(fd, rc, "hiddbgSetHdlsState");
+        reply_err(c, rc, "hiddbgSetHdlsState");
     else
-        reply_ok(fd, NULL, 0);
+        reply_ok(c, NULL, 0);
 }
 
 // STICK L|R x y: -32767..32767 on each axis; stays until changed.
-void cmd_stick(int fd, int argc, char** argv) {
+void cmd_stick(Conn* c, int argc, char** argv) {
     (void)argc;
     HidAnalogStickState s = {
         .x = (s32)strtol(argv[2], NULL, 0),
         .y = (s32)strtol(argv[3], NULL, 0),
     };
-    if (!attach(fd)) return;
+    if (!attach(c)) return;
     if (strcasecmp(argv[1], "L") == 0)
         g_state.analog_stick_l = s;
     else if (strcasecmp(argv[1], "R") == 0)
         g_state.analog_stick_r = s;
     else {
-        reply_err(fd, 0, "stick is L or R");
+        reply_err(c, 0, "stick is L or R");
         return;
     }
     Result rc = push_state();
     if (R_FAILED(rc))
-        reply_err(fd, rc, "hiddbgSetHdlsState");
+        reply_err(c, rc, "hiddbgSetHdlsState");
     else
-        reply_ok(fd, NULL, 0);
+        reply_ok(c, NULL, 0);
 }
 
-void cmd_detach(int fd, int argc, char** argv) {
+void cmd_detach(Conn* c, int argc, char** argv) {
     (void)argc;
     (void)argv;
     if (g_attached) {
@@ -169,5 +169,5 @@ void cmd_detach(int fd, int argc, char** argv) {
         g_attached = false;
         agent_log("virtual controller detached");
     }
-    reply_ok(fd, NULL, 0);
+    reply_ok(c, NULL, 0);
 }

@@ -1,4 +1,4 @@
-// nxagent entry point: process setup, the TCP server and command dispatch.
+// nxagent entry point: process setup, the links (TCP, USB), login and dispatch.
 #include "nxagent.h"
 
 #include <arpa/inet.h>
@@ -10,6 +10,8 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <strings.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 // The heap holds the socket transfer memory (0x100000), a screenshot buffer
@@ -79,45 +81,59 @@ void buf_free(Buf* b) {
     b->size = b->cap = 0;
 }
 
-bool net_send_all(int fd, const void* p, size_t n) {
-    const u8* c = p;
+bool conn_send_all(Conn* c, const void* p, size_t n) {
+    return n == 0 || c->write(c, p, n);
+}
+
+bool conn_recv_all(Conn* c, void* p, size_t n) {
+    u8* dst = p;
     while (n) {
-        ssize_t w = send(fd, c, n, 0);
-        if (w <= 0) {
-            if (w < 0 && errno == EINTR) continue;
-            return false;
+        if (c->rpos < c->rlen) {
+            size_t take = c->rlen - c->rpos;
+            if (take > n) take = n;
+            memcpy(dst, c->rbuf + c->rpos, take);
+            c->rpos += take;
+            dst += take;
+            n -= take;
+            continue;
         }
-        c += w;
-        n -= (size_t)w;
+        // Big reads skip the buffer.
+        if (n >= sizeof(c->rbuf)) {
+            int r = c->read(c, dst, n);
+            if (r <= 0) return false;
+            dst += r;
+            n -= (size_t)r;
+            continue;
+        }
+        int r = c->read(c, c->rbuf, sizeof(c->rbuf));
+        if (r <= 0) return false;
+        c->rpos = 0;
+        c->rlen = (size_t)r;
     }
     return true;
 }
 
-bool net_recv_all(int fd, void* p, size_t n) {
-    u8* c = p;
+bool conn_skip(Conn* c, u64 n) {
+    u8 scratch[0x1000];
     while (n) {
-        ssize_t r = recv(fd, c, n, 0);
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
-            return false;
-        }
-        c += r;
-        n -= (size_t)r;
+        size_t take = n < sizeof(scratch) ? (size_t)n : sizeof(scratch);
+        if (!conn_recv_all(c, scratch, take)) return false;
+        n -= take;
     }
     return true;
 }
 
-bool reply_header(int fd, u64 n) {
+bool reply_header(Conn* c, u64 n) {
     char head[32];
     int len = snprintf(head, sizeof(head), "OK %llu\n", (unsigned long long)n);
-    return net_send_all(fd, head, (size_t)len);
+    return conn_send_all(c, head, (size_t)len);
 }
 
-void reply_ok(int fd, const void* data, size_t n) {
-    if (reply_header(fd, n) && n) net_send_all(fd, data, n);
+void reply_ok(Conn* c, const void* data, size_t n) {
+    if (reply_header(c, n) && n) conn_send_all(c, data, n);
 }
 
-void reply_text(int fd, const char* fmt, ...) {
+void reply_text(Conn* c, const char* fmt, ...) {
     char text[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -125,15 +141,15 @@ void reply_text(int fd, const char* fmt, ...) {
     va_end(ap);
     if (len < 0) len = 0;
     if ((size_t)len >= sizeof(text)) len = sizeof(text) - 1;
-    reply_ok(fd, text, (size_t)len);
+    reply_ok(c, text, (size_t)len);
 }
 
-void reply_buf(int fd, Buf* b) {
-    reply_ok(fd, b->data, b->size);
+void reply_buf(Conn* c, Buf* b) {
+    reply_ok(c, b->data, b->size);
     buf_free(b);
 }
 
-void reply_err(int fd, Result rc, const char* fmt, ...) {
+void reply_err(Conn* c, Result rc, const char* fmt, ...) {
     char msg[512];
     va_list ap;
     va_start(ap, fmt);
@@ -143,7 +159,7 @@ void reply_err(int fd, Result rc, const char* fmt, ...) {
         if (*c == '\n') *c = ' ';
     char line[600];
     int len = snprintf(line, sizeof(line), "ERR 0x%x %s\n", rc, msg);
-    net_send_all(fd, line, (size_t)len);
+    conn_send_all(c, line, (size_t)len);
 }
 
 void agent_log(const char* fmt, ...) {
@@ -159,11 +175,11 @@ void agent_log(const char* fmt, ...) {
     fclose(f);
 }
 
-bool svc_ensure(int fd, const char* name, Result (*init)(void), bool* ready) {
+bool svc_ensure(Conn* c, const char* name, Result (*init)(void), bool* ready) {
     if (*ready) return true;
     Result rc = init();
     if (R_FAILED(rc)) {
-        reply_err(fd, rc, "could not open %s", name);
+        reply_err(c, rc, "could not open %s", name);
         return false;
     }
     *ready = true;
@@ -178,10 +194,10 @@ typedef struct {
     int min_args;  // not counting the command
 } Command;
 
-static void cmd_ping(int fd, int argc, char** argv) {
+static void cmd_ping(Conn* c, int argc, char** argv) {
     (void)argc;
     (void)argv;
-    reply_text(fd, "nxagent %s", NXAGENT_VERSION);
+    reply_text(c, "nxagent %s", NXAGENT_VERSION);
 }
 
 static const Command kCommands[] = {
@@ -203,6 +219,8 @@ static const Command kCommands[] = {
     {"KILL", cmd_kill, 1},
     {"APPS", cmd_apps, 0},
     {"UNINSTALL", cmd_uninstall, 1},
+    {"INSTALL", cmd_install, 1},
+    {"INSTALLFILE", cmd_installfile, 1},
     {"SHOT", cmd_shot, 0},
     {"REBOOT", cmd_reboot, 0},
     {"SHUTDOWN", cmd_shutdown, 0},
@@ -210,34 +228,49 @@ static const Command kCommands[] = {
     {"PRESS", cmd_press, 1},
     {"STICK", cmd_stick, 3},
     {"DETACH", cmd_detach, 0},
+    {"USB", cmd_usb, 1},
 };
 
 #define MAX_LINE 2048
 #define MAX_ARGS 16
 
-// Reads one request line byte by byte, so a PUT payload behind it stays in
-// the socket. Returns false when the peer goes away.
-static bool read_line(int fd, char* line, size_t cap) {
+// TCP and USB clients take turns: one command runs at a time.
+static Mutex g_cmd_lock;
+
+static bool read_line(Conn* c, char* line, size_t cap) {
     size_t n = 0;
     for (;;) {
-        char c;
-        ssize_t r = recv(fd, &c, 1, 0);
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
-            return false;
-        }
-        if (c == '\n') break;
-        if (c == '\r') continue;
-        if (n + 1 < cap) line[n++] = c;
+        char ch;
+        if (!conn_recv_all(c, &ch, 1)) return false;
+        if (ch == '\n') break;
+        if (ch == '\r') continue;
+        if (n + 1 < cap) line[n++] = ch;
     }
     line[n] = '\0';
     return true;
 }
 
-static void serve(int fd) {
+// TCP logs in as soon as it connects. USB has no connect event: the PC sends
+// HELLO, which (re)starts the login on either link.
+static void serve(Conn* c, bool login_first) {
+    bool authed = false;
+    if (login_first) {
+        if (!auth_login(c)) return;
+        authed = true;
+    }
     char line[MAX_LINE];
-    while (read_line(fd, line, sizeof(line))) {
+    while (read_line(c, line, sizeof(line))) {
         if (!line[0]) continue;
+        if (strcmp(line, "HELLO") == 0) {
+            authed = auth_login(c);
+            if (!authed && login_first) return;
+            continue;
+        }
+        if (!authed) {
+            reply_err(c, 0, "login first");
+            if (login_first) return;
+            continue;
+        }
         char* argv[MAX_ARGS];
         int argc = 0;
         char* p = line;
@@ -257,15 +290,41 @@ static void serve(int fd) {
             }
         }
         if (!cmd) {
-            reply_err(fd, 0, "unknown command %s", argv[0]);
+            reply_err(c, 0, "unknown command %s", argv[0]);
             continue;
         }
         if (argc - 1 < cmd->min_args) {
-            reply_err(fd, 0, "%s needs %d argument(s)", cmd->name, cmd->min_args);
+            reply_err(c, 0, "%s needs %d argument(s)", cmd->name, cmd->min_args);
             continue;
         }
-        cmd->fn(fd, argc, argv);
+        mutexLock(&g_cmd_lock);
+        cmd->fn(c, argc, argv);
+        mutexUnlock(&g_cmd_lock);
     }
+}
+
+// ---- TCP ----
+
+static int tcp_read(Conn* c, void* buf, size_t max) {
+    for (;;) {
+        ssize_t r = recv(c->fd, buf, max, 0);
+        if (r < 0 && errno == EINTR) continue;
+        return (int)r;
+    }
+}
+
+static bool tcp_write(Conn* c, const void* buf, size_t n) {
+    const u8* p = buf;
+    while (n) {
+        ssize_t w = send(c->fd, p, n, 0);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return false;
+        }
+        p += w;
+        n -= (size_t)w;
+    }
+    return true;
 }
 
 static int make_listener(void) {
@@ -284,15 +343,9 @@ static int make_listener(void) {
     return fd;
 }
 
-int main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
-    mkdir("sdmc:/config", 0777);
-    mkdir("sdmc:/config/nxagent", 0777);
-    remove(NXAGENT_LOG_PATH);
-    agent_log("nxagent %s up, HOS %u.%u.%u", NXAGENT_VERSION, HOSVER_MAJOR(hosversionGet()),
-              HOSVER_MINOR(hosversionGet()), HOSVER_MICRO(hosversionGet()));
+static Conn g_tcp_conn;
 
+static void tcp_server(void) {
     // Bounded buffers: the defaults reserve several MB of transfer memory.
     // 2.5 MB/s with 0x20000 at most each way; Wi-Fi windows want more.
     static const SocketInitConfig kSocketConfig = {
@@ -330,24 +383,137 @@ int main(int argc, char* argv[]) {
             for (;;) {
                 struct sockaddr_in peer;
                 socklen_t plen = sizeof(peer);
-                int c = accept(ls, (struct sockaddr*)&peer, &plen);
-                if (c < 0) {
+                int fd = accept(ls, (struct sockaddr*)&peer, &plen);
+                if (fd < 0) {
                     agent_log("accept failed (errno %d)", errno);
                     break;
                 }
+                if (!auth_peer_allowed(peer.sin_addr.s_addr)) {
+                    agent_log("%s: not in the allow list", inet_ntoa(peer.sin_addr));
+                    close(fd);
+                    continue;
+                }
                 int one = 1;
-                setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
                 int window = 0x40000;
-                setsockopt(c, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
-                setsockopt(c, SOL_SOCKET, SO_SNDBUF, &window, sizeof(window));
-                agent_log("client %s", inet_ntoa(peer.sin_addr));
-                serve(c);
-                close(c);
+                setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
+                setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &window, sizeof(window));
+                // A client that stops talking must not hold the agent.
+                struct timeval tv = {.tv_sec = 120, .tv_usec = 0};
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+                Conn* c = &g_tcp_conn;
+                c->read = tcp_read;
+                c->write = tcp_write;
+                c->fd = fd;
+                c->peer_ip = peer.sin_addr.s_addr;
+                c->rpos = c->rlen = 0;
+                snprintf(c->peer, sizeof(c->peer), "%s", inet_ntoa(peer.sin_addr));
+                agent_log("client %s", c->peer);
+                serve(c, true);
+                close(fd);
             }
             close(ls);
             svcSleepThread(1000000000ULL);
         }
         socketExit();
     }
+}
+
+// ---- USB ----
+// usbComms with libnx's defaults (VID 057E, PID 3000, one bulk interface).
+// Holding usb:ds keeps other homebrew (DBI's MTP) off the port, so it is
+// opt-in: USB on writes usb.flag.
+
+static int usb_read(Conn* c, void* buf, size_t max) {
+    (void)c;
+    size_t r = usbCommsRead(buf, max);
+    return r ? (int)r : -1;
+}
+
+// A transfer whose size is a multiple of the 512-byte packet ends without a
+// short packet, and the PC's read would wait for more: split it.
+static bool usb_write(Conn* c, const void* buf, size_t n) {
+    (void)c;
+    const u8* p = buf;
+    while (n) {
+        size_t take = n > 0xFFFF ? 0xFFFF : n;  // 0xFFFF % 512 != 0
+        if (take % 512 == 0) take--;
+        if (usbCommsWrite(p, take) != take) return false;
+        p += take;
+        n -= take;
+    }
+    return true;
+}
+
+static Thread g_usb_thread;
+static bool g_usb_started;
+static Conn g_usb_conn;
+
+static void usb_main(void* arg) {
+    (void)arg;
+    Result rc = usbCommsInitialize();
+    if (R_FAILED(rc)) {
+        agent_log("usbCommsInitialize 0x%x", rc);
+        return;
+    }
+    agent_log("usb ready");
+    Conn* c = &g_usb_conn;
+    c->read = usb_read;
+    c->write = usb_write;
+    c->fd = -1;
+    c->peer_ip = 0;
+    snprintf(c->peer, sizeof(c->peer), "usb");
+    for (;;) {
+        c->rpos = c->rlen = 0;
+        serve(c, false);
+        svcSleepThread(500000000ULL);
+    }
+}
+
+static bool usb_start(void) {
+    if (g_usb_started) return true;
+    Result rc = threadCreate(&g_usb_thread, usb_main, NULL, NULL, 0x8000, 0x2C, -2);
+    if (R_FAILED(rc)) {
+        agent_log("usb thread 0x%x", rc);
+        return false;
+    }
+    threadStart(&g_usb_thread);
+    g_usb_started = true;
+    return true;
+}
+
+void cmd_usb(Conn* c, int argc, char** argv) {
+    (void)argc;
+    if (strcasecmp(argv[1], "on") == 0) {
+        FILE* f = fopen(NXAGENT_USB_FLAG, "w");
+        if (f) fclose(f);
+        if (!usb_start()) {
+            reply_err(c, 0, "could not start the USB thread");
+            return;
+        }
+        reply_text(c, "usb on");
+    } else if (strcasecmp(argv[1], "off") == 0) {
+        remove(NXAGENT_USB_FLAG);
+        reply_text(c, g_usb_started ? "usb off from the next start" : "usb off");
+    } else {
+        reply_text(c, "usb %s", g_usb_started ? "on" : "off");
+    }
+}
+
+int main(int argc, char* argv[]) {
+    (void)argc;
+    (void)argv;
+    mkdir("sdmc:/config", 0777);
+    mkdir(NXAGENT_DIR, 0777);
+    remove(NXAGENT_LOG_PATH);
+    agent_log("nxagent %s up, HOS %u.%u.%u", NXAGENT_VERSION, HOSVER_MAJOR(hosversionGet()),
+              HOSVER_MINOR(hosversionGet()), HOSVER_MICRO(hosversionGet()));
+    auth_load_key();
+
+    struct stat st;
+    if (stat(NXAGENT_USB_FLAG, &st) == 0) usb_start();
+
+    tcp_server();
     return 0;
 }
