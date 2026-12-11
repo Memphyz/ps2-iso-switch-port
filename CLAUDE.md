@@ -23,6 +23,7 @@ Port do GH Classic (recompilação estática do Guitar Hero II de PS2, `upstream
 | `switch/src/` | código do Switch e headers que sombreiam os do upstream |
 | `switch/compat/` | o que falta no newlib (`execinfo.h`) e o prelúdio |
 | `switch/probe/` | NRO de sondagem da fase 0 |
+| `nxagent/` | sysmodule + cliente Python para controlar o console pela rede (`docs/guia/12-agente.md`) |
 | `ISOS/` | discos do usuário (ignorado pelo git) |
 | `docs/guia/` | roteiro genérico do porte, catálogo dos módulos, base para automação |
 | `docs/jogos/` | uma ficha por jogo, modelo e matriz comparativa |
@@ -33,4 +34,4 @@ Veja `docs/guia/01-ambiente.md`. Resumo: devkitPro em `C:\devkitPro`; CMake e Ni
 
 ## Console de teste
 
-Switch Mariko com Atmosphère e DBI. FTP do DBI em `192.168.15.8:5000`, usado para enviar NROs para `sdmc:/switch/ghclassic/` e ler logs. NROs rodam pelo hbmenu aberto em *title takeover* (segurar R ao abrir um jogo) para ter a memória cheia.
+Switch Mariko com Atmosphère e DBI. FTP do DBI em `192.168.15.8:5000`, usado para enviar NROs para `sdmc:/switch/ghclassic/` e ler logs. NROs rodam pelo hbmenu aberto em *title takeover* (segurar R ao abrir um jogo) para ter a memória cheia. Com o `nxagent` instalado (porta 6200), teste sem ninguém no console: `py nxagent/nxagent.py run -s <nro>`, `shot`, `press`, `get`, `close` (com `MSYS_NO_PATHCONV=1` no Git Bash).

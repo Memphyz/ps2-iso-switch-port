@@ -25,3 +25,7 @@ build/
 # Local only
 *.log
 .claude/settings.local.json
+
+# nxagent: the console address, per machine
+nxagent/host.txt
+__pycache__/
