@@ -56,6 +56,9 @@ namespace
             {
                 std::strcpy(s_edition, word);
                 std::snprintf(s_dataDir, sizeof s_dataDir, "/switch/ghclassic-%s", word);
+#ifdef GHC_BENCH
+                std::snprintf(s_dataDir, sizeof s_dataDir, "/switch/ghc-bench");
+#endif
             }
         }
         std::fclose(in);

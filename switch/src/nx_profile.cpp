@@ -149,7 +149,20 @@ namespace
         const Handle self = threadGetCurHandle();
         std::fprintf(stderr, "[prof] on: the game and main threads, a sample each a millisecond\n");
         Target targets[2] = {
-            {"game", [] { return static_cast<Handle>(nx_threads::busiest()); },
+            // The game's thread is the busiest one but the main: measured
+            // here once a second (nothing else calls busyLine any more, and
+            // without it the game's samples were all missing).
+            {"game",
+             [] {
+                 static uint64_t last = 0;
+                 const uint64_t now = armTicksToNs(armGetSystemTick());
+                 if (now - last >= 1000000000ull)
+                 {
+                     last = now;
+                     nx_threads::busyLine();
+                 }
+                 return static_cast<Handle>(nx_threads::busiest());
+             },
              [] { return gh2::frames().published(); }},
             {"host", [] { return static_cast<Handle>(nx_threads::mainHandle()); },
              [] { return nx_profile::hostFrames.load(std::memory_order_relaxed); }},

@@ -1,0 +1,27 @@
+; Benchmark (switch/bench/bench.py): a first boot to the main menu, then
+; upstream's song_autoplay: "Shout at the Devil" on expert by autoplay, to
+; the results. Run in a data folder of its own, never the player's: the
+; first boot makes a save there. The score checks that an optimization did
+; not change the game. Timeouts sized for the Switch, whose boot takes ~45 s.
+(needs gh2)
+(print "[bench] boot start")
+(wait_screen guitar_help_screen 240)
+{ui goto_screen main_screen}
+(wait_screen main_screen 60)
+(print "[bench] main menu")
+{gamecfg set mode quickplay}
+{game set_song shoutatthedevil}
+{{game get_player_config 0} set_difficulty expert}
+{{game get_player_config 0} set autoplay TRUE}
+{game set_quickplay}
+{ui goto_screen loading_screen}
+(print "[bench] song loading")
+(wait_screen game_screen 120)
+(print "[bench] song start")
+(wait_screen endgame_screen 400)
+(print "[bench] song end")
+(wait 3)
+(expect {player0 score} 158678)
+(expect {player0 longest_streak} 518)
+(print "[bench] score ok")
+(quit)

@@ -157,6 +157,12 @@ As linhas marcadas com **[GH]** ou **[GoW]** aconteceram em um jogo só, mas o p
 | acesso à RAM do guest caro | → sombra das macros de memória; `__restrict` não ajuda | [09](09-desempenho.md#acesso-à-memória-do-guest) |
 | `[nx] game frame rate 60`, 28 presents/s **[GH]** | edição sem `settings.ini` → 30 fps inicial | [gh desempenho](../jogos/gh-classic/desempenho.md#edição-gh80s-a-60-fps-2026-12-09) |
 | carregamento de ~9 s a 5–14 fps no início da música **[GH]** | CPU da thread do jogo → em aberto | [gh desempenho](../jogos/gh-classic/desempenho.md#edição-gh80s-a-30-fps-2026-12-09-segunda-sessão) |
+| travadinha de 0,2 s no meio da música, `[hitch] host ... before 200` | a thread do log grava no SD segurando a trava do `stderr` → copiar e gravar fora da trava | [09](09-desempenho.md#fontes-de-travadinha-encontradas-e-as-correções-genéricas) |
+| 4–5 quadros seguidos de 50 ms com `record 19` | alvo refeito com `dkQueueWaitIdle` → destruição adiada | [09](09-desempenho.md#fontes-de-travadinha-encontradas-e-as-correções-genéricas) |
+| todo boot refaz o que devia estar em cache (fontes, pôsteres) | `/proc/self/exe` não existe → `nx_build_id.cpp` | [09](09-desempenho.md#executável-sem-procselfexe) |
+| o profiler não acha a thread do jogo (0 amostras) | `busiest()` só é atualizado por `busyLine()` → chamá-lo uma vez por segundo | [09](09-desempenho.md#profiler-por-amostragem) |
+| as últimas ~2 s do log somem na saída | o upstream sai por `std::_Exit` → `--wrap=_Exit` grava o buffer antes | [10](10-modulos.md) |
+| o jogo de teste fecha sozinho aos ~15 s | watchdog do cenário (8 s sem consulta à UI) → `GHC_BENCH` | [09](09-desempenho.md#banco-de-testes-com-cenário) |
 
 ## NSP e instalação
 
@@ -184,3 +190,8 @@ As linhas marcadas com **[GH]** ou **[GoW]** aconteceram em um jogo só, mas o p
 | `nxlink.exe` trava | o sphaira não responde à descoberta UDP → `run` do agente | [12](12-agente.md#problemas-e-sintomas) |
 | `/switch/...` vira `C:/Program Files/Git/switch/...` | Git Bash → `MSYS_NO_PATHCONV=1` | [12](12-agente.md#antes-de-usar) |
 | o agente recusa o login, não responde ou o console congelou | veja a tabela do agente | [12](12-agente.md#problemas-e-sintomas) |
+| `write ... failed (card full?)` com espaço sobrando | arquivo acima de 4 GB no FAT32 → substituição de exefs sobre o NSP instalado | [09](09-desempenho.md#banco-de-testes-com-cenário) |
+| um NRO não monta o romfs de outro título (`0xcbf39a02`, `2002-6000`) | sem permissão → substituição de exefs | [09](09-desempenho.md#banco-de-testes-com-cenário) |
+| segurar R no título não abre o hbmenu | o takeover do Atmosphère só vale para IDs `0100…` → NSP com ID de aplicativo | [08](08-nsp.md) |
+| a macro abriu o jogo errado | a ordem da tela inicial não é a lista de aplicativos → `launch --title` confere e fecha o errado | [12](12-agente.md#problemas-e-sintomas) |
+| a macro abriu as Configurações | depois de um boot o cursor fica nos botões de cima → `home_first_tile` confere na captura | [12](12-agente.md#problemas-e-sintomas) |

@@ -187,13 +187,17 @@ namespace
                 line += part;
             }
             line += nx_disc_cache::stats();
+            // Every second: the system sets its own clocks again when the
+            // app first gets the focus, about a second into the boot, and the
+            // boot's script parsing is the heaviest CPU work there is
+            // (gh80s.log, 2026-12-11: 1020/307 MHz for the first 5 s).
+            if (const int raised = nx_keep_clocks())
+            {
+                std::snprintf(part, sizeof part, " clocks raised again: %d", raised);
+                line += part;
+            }
             if (second % 5 == 0)
             {
-                if (const int raised = nx_keep_clocks())
-                {
-                    std::snprintf(part, sizeof part, " clocks raised again: %d", raised);
-                    line += part;
-                }
                 std::snprintf(part, sizeof part, " small-block arena %u MB", nx_malloc_arena_mb());
                 line += part;
                 if (clocks)

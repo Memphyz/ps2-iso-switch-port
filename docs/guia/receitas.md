@@ -122,6 +122,17 @@ py nxagent/nxagent.py rm /switch/ghclassic/profile.on              # desligue de
 
 - O que as linhas `[pace]`, `[hitch]`, `[diag]` e `[nx] render scale` querem dizer: [09-desempenho.md](09-desempenho.md#instrumentação-uma-rodada-só).
 - Profiler: [09-desempenho.md](09-desempenho.md#profiler-por-amostragem).
+
+Comparar duas builds com números (uma música em autoplay, [09](09-desempenho.md#banco-de-testes-com-cenário)):
+
+```sh
+cmake -S . -B build/nx -DGHC_BENCH=ON && ninja -C build/nx ghclassic_nro   # pelo bash do devkitPro
+cp build/nx/ghclassic.elf build/bench/a.elf
+py switch/bench/bench.py a --elf build/bench/a.elf             # boot, carregamento, fps, travadas, pontuação
+py switch/bench/bench.py a --elf build/bench/a.elf --profile   # o mesmo, com o profiler
+py switch/bench/bench.py --cleanup                             # tira a substituição; o título volta ao normal
+cmake -S . -B build/nx -DGHC_BENCH=OFF                         # antes de gerar NSP para jogar
+```
 - Clocks: [09-desempenho.md](09-desempenho.md#clocks-reaplicados).
 
 ## Mexer no upstream sem editá-lo

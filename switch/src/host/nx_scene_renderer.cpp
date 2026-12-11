@@ -533,6 +533,9 @@ namespace gh2::nx
         std::unordered_map<const MeshData *, GpuMesh> meshes;
         std::unordered_map<const TextureData *, GpuTexture> textures;
         std::unordered_map<uint32_t, std::vector<TargetImage>> targets;
+        // Targets remade at another size, kept until the GPU is surely past
+        // their last use (kRetireAfter frames) and destroyed then.
+        std::vector<TargetImage> retiredTargets;
         std::unordered_map<const MeshData *, std::shared_ptr<const MeshData>> trimmed;
         std::unordered_map<const MeshData *, MeshBinding> transientBindings;
         FrameDataSlot frameData[kFrameSlots];
@@ -679,6 +682,9 @@ namespace gh2::nx
                 for (TargetImage &t : entry.second)
                     destroyTarget(t);
             targets.clear();
+            for (TargetImage &t : retiredTargets)
+                destroyTarget(t);
+            retiredTargets.clear();
             for (FrameDataSlot &slot : frameData)
                 gpu->data.free(slot.buffer);
             for (TransientSlot &slot : transientData)
@@ -919,10 +925,14 @@ namespace gh2::nx
             if (t.color && t.width == w && t.height == h && t.copied == copied && t.levels == levels &&
                 t.format == format)
                 return &t;
+            // The old image goes to retiredTargets rather than waiting here
+            // for the GPU to go idle: that wait took some 19 ms a frame when a
+            // target changed size frame after frame mid-song, four or five
+            // 50 ms frames in a row (build/bench, 2026-12-11).
             if (t.color)
             {
-                dkQueueWaitIdle(gpu->queue);
-                destroyTarget(t);
+                retiredTargets.push_back(t);
+                t = TargetImage{};
             }
             t.copied = copied;
             t.levels = levels;
@@ -1463,6 +1473,14 @@ namespace gh2::nx
 
         void retire(uint64_t serial)
         {
+            for (auto it = retiredTargets.begin(); it != retiredTargets.end();)
+                if (it->lastUsed + kRetireAfter < serial)
+                {
+                    destroyTarget(*it);
+                    it = retiredTargets.erase(it);
+                }
+                else
+                    ++it;
             if (serial % kScanEvery != 0u)
                 return;
             const bool crowded = gpu->imageIds.left() < Gpu::kImageDescriptors / 4u;

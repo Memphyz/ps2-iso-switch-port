@@ -31,3 +31,4 @@ nxagent/host.txt
 __pycache__/
 nxagent/key.txt
 nxagent/key.txt.old
+backups/

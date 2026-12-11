@@ -27,6 +27,13 @@ O que se aprendeu fazendo um recomp rodar liso no Switch. As regras e ferramenta
 | Capturas de tela de diagnóstico | picos a cada 5 s | só com um arquivo-gatilho no SD | `nx_frontend.cpp` |
 | Thread de áudio sem prioridade própria | som parando | núcleo 2, prioridade 0x28 | `nx_trace.cpp` |
 | O profiler despejando o arquivo na prioridade de amostragem | áudio reiniciando logo depois dos dumps | dump numa prioridade baixa, e o quadro dele não entra na conta | `nx_profile.cpp` |
+| A thread do log gravando no SD **segurando a trava do `stderr`** (`fflush`) | `[hitch] host 186–240 ms: before 186…` e 5 quadros do jogo pulados no meio da música; no perfil, a thread principal em `log::write` → `mutexLock` | copiar o buffer sob a trava (microssegundos) e gravar com `write()` depois de soltá-la | `nx_log.cpp` |
+| Alvo de renderização refeito com `dkQueueWaitIdle` ao mudar de tamanho | 4 a 5 quadros seguidos de 50 ms (`record 19 ms`) ~10 s depois de a música começar; no perfil, `targetImage` → `Queue::waitIdle` | a imagem antiga vai para uma fila e é destruída `kRetireAfter` quadros depois, em `retire()` | `nx_scene_renderer.cpp` |
+| Cache do upstream sem chave: `read_symlink("/proc/self/exe")` falha no Switch | o boot refaz fontes e pôsteres sempre (75–82% do boot em `vector_fonts::inside`) | `/proc/self/exe` passa a ser `cache/build-id`, com um hash do código, regravado só quando muda | `nx_build_id.cpp` |
+
+### Executável sem `/proc/self/exe`
+
+Um cache "faz uma vez e guarda" costuma usar o tamanho e a data do próprio executável como chave, achado por `/proc/self/exe`. No Switch não há `/proc`: a chave sai vazia e o cache nunca vale. No GH Classic (`made_cache.cpp`) isso refazia as fontes vetoriais e os pôsteres a cada boot. `nx_build_id.cpp` embrulha `std::filesystem::read_symlink` (`-Wl,--wrap=_ZNSt10filesystem12read_symlinkERKNS_7__cxx114pathERSt10error_code`): para `/proc/self/exe` devolve `cache/build-id` na pasta de dados, um arquivo com um hash FNV-1a dos segmentos de código e de dados só-leitura (tamanhos e uma palavra a cada 4 KB, via `svcQueryMemory`). Ele só é regravado quando o hash muda, então tamanho e data ficam estáveis entre boots da mesma build. Procurar a nota `.note.gnu.build-id` na memória não deu certo: a varredura achou outros bytes antes. Procure `/proc/self` no código de qualquer jogo novo.
 
 ### Cache de disco
 
@@ -162,6 +169,16 @@ Uma rodada no console é cara: copiar, abrir, jogar uma música, ler o log. Ponh
 Notas:
 - Para medir travas, conte o `pthread_mutex_lock` só quando o `trylock` falha. Assim o custo fica só na contenção.
 - Temperatura: `tsOpenSession(TsDeviceCode_LocationInternal)` + `tsSessionGetTemperature` a partir do firmware 10, com `tsGetTemperature` como alternativa.
+
+### Banco de testes com cenário
+
+Para comparar builds com números, e não com impressão, o `switch/bench/` roda **a mesma música em autoplay** e mede boot, carregamento e ritmo:
+
+- `song.dta`: um cenário do upstream (`--scenario`, só na build de desenvolvimento) que espera o menu, monta um quickplay em autoplay, espera a música acabar e confere a pontuação e a maior sequência (se mudarem, a build mudou o jogo). Marcadores `[bench] ...` no log separam as fases;
+- `bench.py`: converte o ELF em NSO, instala como **substituição de exefs do Atmosphère** (`/atmosphere/contents/<título>/exefs/main`) sobre um NSP completo já instalado, abre o título pelo agente, espera o fim e resume o log (segundos de `[diag]` entre marcadores, `[pace]` e `[hitch]` durante a música). `--profile` liga o profiler; `--cleanup` tira a substituição. `BENCH_USB=1` usa o agente pelo cabo;
+- `-DGHC_BENCH=ON` compila a build de teste: pasta de dados própria (`/switch/ghc-bench`, os saves do usuário não são tocados), o cenário nos argumentos e o watchdog do cenário desligado (ele encerra o jogo após 8 s sem consulta à UI, e o único teste dele é `gh2::moviePlaying`, embrulhado para devolver `true`).
+
+Por que a substituição de exefs e não um NRO: o disco do GH II tem 4,6 GB e o cartão é FAT32 (máximo de 4 GB por arquivo), e um NRO não consegue montar o romfs de outro título (`romfsMountDataStorageFromProgram` → `0xcbf39a02`; `fsOpenFileSystemWithId` → `2002-6000`, permissão). A substituição usa o disco que já está dentro do NSP. **Rode duas vezes** quando a mudança mexe em cache: a primeira o monta, a segunda é o boot de todo dia.
 
 ### Profiler por amostragem
 

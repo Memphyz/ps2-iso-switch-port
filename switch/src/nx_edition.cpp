@@ -17,7 +17,10 @@
 // changes anything for the plain NRO and NSP.
 
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 extern "C" const char *nx_edition(void);
@@ -31,7 +34,22 @@ extern "C"
     int __wrap_main(int argc, char *argv[])
     {
         if (!nx_edition())
+        {
+            // An NRO given upstream's --data <dir> (a test run kept apart
+            // from the player's save, docs/guia/receitas.md) works there:
+            // what the port reads and writes by relative name (profile.on,
+            // shots/, profile/) follows the data directory. (Mounting an
+            // installed title's romfs from an NRO to read its disc is
+            // refused: docs/guia/09-desempenho.md#banco-de-testes-com-cenário.)
+            for (int i = 0; i + 1 < argc; ++i)
+                if (std::strcmp(argv[i], "--data") == 0)
+                {
+                    mkdir(argv[i + 1], 0777);
+                    chdir(argv[i + 1]);
+                    std::fprintf(stderr, "[nx] data directory %s\n", argv[i + 1]);
+                }
             return __real_main(argc, argv);
+        }
         static std::string flag = "--data";
         // Without the device, as the plain build's working directory is named.
         static std::string dir = nx_data_dir();
@@ -39,6 +57,10 @@ extern "C"
         if (args.empty())
             args.push_back(const_cast<char *>("ghclassic"));
         args.insert(args.begin() + 1, {flag.data(), dir.data()});
+#ifdef GHC_BENCH
+        static std::string scenarioFlag = "--scenario", scenario = "/switch/ghc-bench/bench/song.dta";
+        args.insert(args.begin() + 3, {scenarioFlag.data(), scenario.data()});
+#endif
         args.push_back(nullptr);
         std::fprintf(stderr, "[edition] %s: discs in romfs:/PUT_DISC_HERE, the rest in %s\n", nx_edition(),
                      dir.c_str());
@@ -52,3 +74,13 @@ extern "C"
         return __real__ZN3gh24save8lastGameB5cxx11Ev();
     }
 }
+
+#ifdef GHC_BENCH
+// Linked with -Wl,--wrap=_ZN3gh212moviePlayingEv in a bench build only: its
+// one caller is the scenario's stall watchdog, which quits after 8 s without
+// a UI poll, and the Switch's boot holds the UI longer than that.
+extern "C" bool __wrap__ZN3gh212moviePlayingEv()
+{
+    return true;
+}
+#endif

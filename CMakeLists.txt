@@ -172,6 +172,7 @@ set(GHC_SWITCH_SOURCES
     switch/src/raylib_codecs.c
     switch/src/nx_posix.c
     switch/src/nx_paths.cpp
+    switch/src/nx_build_id.cpp
     switch/src/nx_joystick.c
     switch/src/nx_log.cpp
     switch/src/nx_profile.cpp
@@ -288,6 +289,17 @@ add_dependencies(ghclassic ghc_shaders)
 target_include_directories(ghclassic PRIVATE "${GHC_SHADER_DIR}")
 # deko3dd checks every call and reports misuse through the device's debug
 # callback (the log's [gpu] lines); deko3d is the release build.
+# A benchmark build (switch/bench/): run as the installed GH II edition with
+# this build's code put in its place through Atmosphère's exefs override, it
+# keeps its data in /switch/ghc-bench, never the player's, and plays
+# /switch/ghc-bench/bench/song.dta. Never for an NSP that is kept.
+option(GHC_BENCH "Benchmark build: data in /switch/ghc-bench, runs the bench scenario" OFF)
+if(GHC_BENCH)
+    set_source_files_properties(switch/src/nx_startup.cpp switch/src/nx_edition.cpp PROPERTIES COMPILE_DEFINITIONS GHC_BENCH)
+    # The scenario's stall watchdog (8 s without a UI poll) would end the
+    # run in the Switch's long boot and song loads: it waits out a movie.
+    target_link_options(ghclassic PRIVATE -Wl,--wrap=_ZN3gh212moviePlayingEv)
+endif()
 option(GHC_DEKO3D_DEBUG "Link the checked deko3d build (slower: its argument checks on every call)" OFF)
 target_link_libraries(ghclassic PRIVATE $<IF:$<BOOL:${GHC_DEKO3D_DEBUG}>,deko3dd,deko3d>)
 target_link_libraries(ghclassic PRIVATE -Wl,--whole-archive ghc_game ghc_layer -Wl,--no-whole-archive)
@@ -299,7 +311,8 @@ target_link_options(ghclassic PRIVATE -Wl,--wrap=pthread_create -Wl,--wrap=getcw
     -Wl,--wrap=_ZNSt10filesystem8absoluteERKNS_7__cxx114pathERSt10error_code
     -Wl,--wrap=pthread_detach -Wl,--wrap=__cxa_throw -Wl,--wrap=pthread_cond_timedwait
     -Wl,--wrap=SDL_PutAudioStreamData -Wl,--wrap=SDL_GetJoystickPath -Wl,--wrap=SDL_InitSubSystem -Wl,--wrap=SDL_OpenAudioDeviceStream
-    -Wl,--wrap=setvbuf -Wl,--wrap=fflush -Wl,--wrap=audrvVoiceAddWaveBuf -Wl,--wrap=audrenWaitFrame
+    -Wl,--wrap=setvbuf -Wl,--wrap=_Exit
+    -Wl,--wrap=_ZNSt10filesystem12read_symlinkERKNS_7__cxx114pathERSt10error_code -Wl,--wrap=fflush -Wl,--wrap=audrvVoiceAddWaveBuf -Wl,--wrap=audrenWaitFrame
     -Wl,--wrap=_ZN3gh28settings14rereadGraphicsEv
     -Wl,--wrap=_read_r -Wl,--wrap=_write_r -Wl,--wrap=_open_r -Wl,--wrap=_stat_r -Wl,--wrap=pthread_mutex_lock
     -Wl,--wrap=_lseek_r -Wl,--wrap=_close_r -Wl,--wrap=_ZN3gh25input15ownsControllersEv

@@ -70,6 +70,25 @@ Feita sem medir no console, depois de uma música pesada que travou muito com o 
 | resolução dinâmica (100 a 60%) | GPU, quando passa do período do quadro |
 | clocks reaplicados ao voltar ao foco e a cada 5 s | todo jogo depois de uma ida ao HOME, espera ou troca de dock |
 
+## Banco de testes: cache, log e alvos (2026-12-11)
+
+Medido com o [banco de testes](../../guia/09-desempenho.md#banco-de-testes-com-cenário): "Shout at the Devil" no expert em autoplay, sobre o NSP completo do GH II, `settings.ini` do usuário (30 fps, `render_scale` 50, iluminação `last_gen`), CPU 1785 e GPU 921 MHz. A pontuação (158678) e a maior sequência (518) conferem em todas as rodadas.
+
+| Rodada | Boot até o menu | Carregar a música | Segundos < 27 fps | Pior segundo | Travadas na música |
+|---|---|---|---|---|---|
+| base | 33 s | 8 s | 2 | 24 fps | 12 |
+| clocks reaplicados a cada 1 s | 30 s | 7 s | 1 | 18 fps | 12 |
+| + chave do cache (`nx_build_id.cpp`), 1ª vez | 31 s | 7 s | 1–3 | 22 fps | 12–21 |
+| + chave do cache, cache pronto | **10 s** | **5 s** | 1 | 24 fps | 15 |
+| + log fora da trava, alvos adiados (1ª vez, refaz o cache) | 32 s | 8 s | **0** | **30 fps** | **3** |
+| + log fora da trava, alvos adiados, cache pronto | **9 s** | **5 s** | **0** | **30 fps** | **2** |
+
+- **Boot:** 75–82% do boot era `vector_fonts::inside`/`bakeFont`, refeito sempre porque o `made_cache` não achava `/proc/self/exe`. Uma build nova refaz o cache uma vez (~30 s); daí em diante, ~10 s.
+- **Travadas de ~200 ms com 5 quadros pulados** (as que fazem errar nota): a thread principal parada em `log::write`, esperando a trava do `stderr` que a thread do log segurava durante a gravação no SD.
+- **Rajada de 4–5 quadros de 50 ms ~10 s após o início:** um alvo de renderização mudando de tamanho quadro a quadro, cada troca com `dkQueueWaitIdle` (19 ms).
+- **As 2 que sobram** são `game frame wait` (a thread do jogo atrasou um quadro) e caem fora do jogo: o primeiro quadro da música, antes da primeira nota, e a passagem para a tela de resultado (`UpdateHelpText`, `script::parse`). Com as notas descendo, nenhuma.
+- **Fica em 30 fps:** a thread do jogo precisa de ~21 ms por quadro nas cenas pesadas; a 60 oscilaria entre 40 e 50 fps, pior que 30 cravados num jogo de ritmo.
+
 ## A confirmar no próximo teste
 
 - a mesma música pesada: `[pace]` (repetidos e pulados), `[nx] render scale` e `[hitch]`;

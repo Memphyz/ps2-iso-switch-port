@@ -20,7 +20,9 @@ Hoje tudo convive em `switch/`. Ao começar o segundo jogo, o plano é mover os 
 | `src/nx_posix.c` | genérico | `getcwd` sem `sdmc:`, `rename` que sobrescreve no FAT, `sysconf`, `pthread_detach` | nada |
 | `src/nx_paths.cpp` | genérico | `std::filesystem::absolute` que mantém `romfs:/` e `sdmc:/` | nada |
 | `src/nx_backtrace.cpp` | genérico | pilha legível num crash, handler de `std::terminate` | o nome do ELF no texto |
-| `src/nx_log.cpp` | genérico | `stderr` com buffer de 256 KB, gravado por uma thread a cada 2 s | nada |
+| `src/nx_log.cpp` | genérico | `stderr` com buffer de 256 KB, gravado por uma thread a cada 2 s **fora da trava do `stderr`**; `--wrap=_Exit` grava o resto antes de sair | nada |
+| `src/nx_build_id.cpp` | genérico | `read_symlink("/proc/self/exe")` devolve `cache/build-id` com um hash do código, para caches com chave no executável | o nome do arquivo, se o jogo guarda o cache em outro lugar |
+| `bench/` (`song.dta`, `bench.py`, `settings.ini`) | do jogo (o método é genérico) | música em autoplay por substituição de exefs, com `-DGHC_BENCH=ON` | o cenário e o título |
 | `src/nx_malloc.cpp` | genérico | alocador por classes de tamanho na frente do newlib ([09-desempenho.md](09-desempenho.md)) | o tamanho da arena, pelo uso |
 | `src/nx_disc_cache.cpp/.h` | genérico | cache de leitura de `.iso` e `.bin`, com leitura antecipada | as extensões, se o jogo usa outro formato |
 | `src/nx_diag.cpp/.h` | genérico | `[diag]`: E/S e travas por tipo de thread, clocks, temperatura | quais threads são "jogo" e "principal" |
