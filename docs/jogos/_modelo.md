@@ -1,6 +1,6 @@
 # <Nome do jogo> (<título original>, <console>)
 
-Copie esta pasta como `docs/jogos/<id-do-jogo>/` ao começar um porte. Preencha conforme avança, na mesma sessão de cada marco. O que for genérico vai para [docs/guia](../guia), não aqui.
+Copie este arquivo para `docs/jogos/<id-do-jogo>/README.md` ao começar um porte, e crie ao lado um `.md` por assunto (build, boot, renderer, desempenho, nsp) quando ele crescer. Preencha conforme avança, na mesma sessão de cada marco. O que for genérico vai para [docs/guia](../guia), não aqui.
 
 ## Ficha
 

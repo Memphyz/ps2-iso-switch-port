@@ -1,6 +1,6 @@
 # ps2-iso-switch-port
 
-Port do GH Classic (recompilação estática do Guitar Hero II de PS2, `upstream/GHClassic`) para rodar nativo no Nintendo Switch 1 (Atmosphère), como NRO e depois NSP.
+Port do GH Classic (recompilação estática do Guitar Hero II de PS2, `upstream/GHClassic`) para rodar nativo no Nintendo Switch 1 (Atmosphère), como NRO (pelo hbmenu) ou NSP (instalado).
 
 ## Regras
 
@@ -30,7 +30,11 @@ Port do GH Classic (recompilação estática do Guitar Hero II de PS2, `upstream
 
 ## Build
 
-Veja `docs/guia/01-ambiente.md`. Resumo: devkitPro em `C:\devkitPro`; CMake e Ninja nativos do Windows (o `make` do MSYS quebra com o `C:` nos caminhos de dependência); toolchain `C:/devkitPro/cmake/Switch.cmake`.
+Veja `docs/guia/01-ambiente.md`. Resumo: devkitPro em `C:\devkitPro`; configure e compile **pelo bash do devkitPro** (`C:/devkitPro/msys2/usr/bin/bash.exe -lc "cd /c/Github/guitar-hero-nsp-port && cmake ..."`), com `-G Ninja` (o `make` do MSYS quebra com o `C:` nos `.d`) e toolchain `/opt/devkitpro/cmake/Switch.cmake`. O CMake do Git Bash e o nativo do Windows não servem.
+
+## Achar respostas
+
+Antes de investigar um problema, procure o sintoma em `docs/guia/problemas.md` (índice de erros, códigos e comportamentos, com a correção e o link para o detalhe). Para uma tarefa, veja o caminho rápido em `docs/guia/receitas.md`. Um `grep -rn "<código ou mensagem>" docs/` costuma achar o resto.
 
 ## Console de teste
 

@@ -55,6 +55,7 @@ Hoje tudo convive em `switch/`. Ao começar o segundo jogo, o plano é mover os 
 | `switch/tools/get_icons.sh` | genérico | nomes Redump e recortes |
 | `switch/tools/profile_report.sh` | genérico | caminho do ELF |
 | `switch/tools/generate.py` | do jogo | chama os scripts do upstream |
+| `switch/tools/check_doc_links.py` | genérico | nada; confere e resolve os links e âncoras dos docs |
 | `switch/probe/main.cpp` | por recompilador | nada, para o PS2Recomp |
 
 ## Os `--wrap` do link

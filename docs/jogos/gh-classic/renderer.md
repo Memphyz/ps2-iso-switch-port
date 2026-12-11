@@ -34,7 +34,7 @@ Feito:
   - a janela do crowd (`inWindow`).
 - **Vídeo:** filme (4:3) e quadros do jogo, centralizados em 1280x720 com barras pretas.
 - **Capturas de tela:** só com `shots.on` na pasta de dados, em `shots/NNNN.bmp`, com uma linha `[shot]` no log. Para ver a tela sem atrapalhar o jogo, use o `pixelPeek` do sys-botbase.
-- **Tempo de GPU por etapa** (sombras, cena, pós) no `[pace]` e no `[hitch]`: cerca de 4 ms por quadro.
+- **Tempo de GPU por etapa** (sombras, cena, pós) no `[pace]` e no `[hitch]`: cerca de 6,5 ms por quadro (medidos antes de 2026-12-10 como 4 ms, com os carimbos lidos errado; veja [desempenho.md](desempenho.md)).
 - **Visual do 360** (`lighting = next_gen`): escrito e compilado, **ainda não visto no console**.
   - Alvo HDR `RGBA16_Float`.
   - `x360.vert`/`x360.frag` com tangentes geradas na CPU (`buildTangents`, segundo vertex buffer, atributo 4).

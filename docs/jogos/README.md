@@ -4,7 +4,7 @@ Uma pasta por jogo, com o que só vale para ele. Para começar um jogo novo, cop
 
 | Jogo | Console | Recompilador | Estado | Ficha |
 |---|---|---|---|---|
-| GH Classic (Guitar Hero II, GH1, Rocks the 80s) | PS2 | PS2Recomp | jogável a 30 fps; NSP gerado, aguardando teste | [gh-classic](gh-classic/README.md) |
+| GH Classic (Guitar Hero II, GH1, Rocks the 80s) | PS2 | PS2Recomp | jogável a 30 fps, como NRO e NSP | [gh-classic](gh-classic/README.md) |
 | God of War e God of War II (God of War Collection) | PS Vita | vitaRT | estudo de um porte de terceiros (gow-nx); NSP planejado | [god-of-war](god-of-war/README.md) |
 
 ## Matriz comparativa

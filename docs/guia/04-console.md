@@ -35,8 +35,7 @@ Pela instalação de rede, MTP ou cartão do DBI. Um NSP assinado por você prec
 | O sistema mostrou um código de erro sem nem abrir o app | `sd:/atmosphere/erpt_reports/<uuid>`: binário; `strings -n 4` mostra `ApplicationID`, `ErrorCode` e flags como `CreateProcessFailureFlag` |
 | Erro fatal do sistema | `sd:/atmosphere/fatal_reports/` |
 | Log do próprio jogo | a pasta de dados do jogo no SD |
-
-| O app fechou com o erro 2168-0001 e nenhum log | saída por `abort`, `exit` ou exceção com threads vivas: o hbloader descarregou o NRO ([06-runtime.md](06-runtime.md), problema 8) |
+| O app fechou com o erro 2168-0001 e nenhum log | saída por `abort`, `exit` ou exceção com threads vivas: o hbloader descarregou o NRO ([06-runtime.md, problema 8](06-runtime.md#8-erro-2168-0001-ao-sair-sem-log)) |
 
 O `<tick>` no nome é segundos desde 1970: `date -d @<tick>` diz quando foi. Para saber o que um código `2XXX-YYYY` quer dizer, procure o módulo no código do Atmosphère (o 2009 é o loader, por exemplo) e o número no `results` dele.
 

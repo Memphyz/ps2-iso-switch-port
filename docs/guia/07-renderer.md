@@ -69,7 +69,7 @@ uam -s vert -o /tmp/mesh_vert.dksh /tmp/mesh.vert
 ## Armadilhas
 
 - **Sem SDL video.** O SDL do Switch pega a janela nativa (`nwindowGetDefault`) se o subsistema de vídeo for iniciado. O deko3d precisa dela, então o frontend inicia só `SDL_INIT_EVENTS`. O áudio e o gamepad iniciam os seus subsistemas.
-- **`uam` não aceita `push_constant`.** É preciso reescrever o bloco (veja acima). `gl_ClipDistance` funciona.
+- **`uam` não aceita `push_constant`.** É preciso reescrever o bloco (veja acima). O `uam` aceita `gl_ClipDistance`, mas no console ele descarta desenhos (veja abaixo).
 - **Bindings colidem ao tirar o `set`.** O deko3d não tem descriptor sets. Achate `set = S, binding = B` em `S*8 + B`, e ligue os recursos nesses números no C++ (`kFrameDataBinding` etc. em `nx_scene_renderer.cpp`).
 - **Sem `gl_VertexIndex` no `uam`.** Troque por `gl_VertexID`.
 - **Eixo Y invertido.** No Vulkan o Y do espaço de recorte aponta para baixo na tela; no deko3d, com o `uam`, aponta para cima. Todo quadro saía de cabeça para baixo (não espelhado). O `dksh.cmake` embrulha o `main` de todo shader de vértice e nega `gl_Position.y` no fim, e o resto (alvos de render, cópias de tela, pós-processamento) fica igual ao do Vulkan. Os testes sintéticos não pegaram porque o quadrado era simétrico: um teste de orientação precisa de algo assimétrico.

@@ -21,7 +21,7 @@ A saída vai para a tela, para o stdout (pelo nxlink, se for o caso) e para `sdm
 
 ```sh
 ninja -C build/nx ghc_probe_nro
-curl --ftp-create-dirs -T build/nx/ghc_probe.nro ftp://<ip>:5000/switch/ghclassic/ghc_probe.nro
+curl --ftp-create-dirs -T build/nx/ghc_probe.nro ftp://<ip>:5000/switch/ghc_probe.nro   # fora da pasta do jogo: o hbmenu mostra um NRO por pasta
 ```
 
 No console: abra o hbmenu **segurando R ao iniciar um jogo** (title takeover) e rode `ghc_probe`. Depois:

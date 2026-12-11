@@ -21,7 +21,7 @@ Primeiro jogo portado com este repositório. Tudo aqui é específico dele; as t
 | Código do jogo | gerado do ISO do usuário em tempo de build |
 | Discos | GH II (obrigatório); GH1 e Rocks the 80s montados por cima dele (`content/games.h`) |
 
-## Estado (2026-12-09)
+## Estado (2026-12-11)
 
 | Etapa | Estado |
 |---|---|
@@ -29,9 +29,9 @@ Primeiro jogo portado com este repositório. Tudo aqui é específico dele; as t
 | Boot no console | feito; chega aos menus e às músicas |
 | Entrada e áudio | feitos |
 | Renderer deko3d | sombreamento do PS2 feito; visual do 360 escrito, ainda não visto no console |
-| Desempenho | 30 fps na música; correções de travadinha aguardando teste |
+| Desempenho | 30 fps na música; o carregamento de ~9 s no início de cada música segue em aberto |
 | NRO | feito |
-| NSP leve e completos (um por jogo) | gerados; o erro 2009-0082 foi corrigido, falta testar de novo |
+| NSP leve e completos (um por jogo) | feitos; o completo do Rocks the 80s rodou 21 músicas em 47 min ([desempenho.md](desempenho.md#edição-gh80s-a-30-fps-2026-12-09-segunda-sessão)) |
 
 ## Documentos
 
