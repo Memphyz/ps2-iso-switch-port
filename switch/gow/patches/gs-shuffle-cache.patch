@@ -1,0 +1,63 @@
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
+@@ -684,7 +684,7 @@
+     GLint locShTexa = -1;
+     GLint locShInvSize = -1, locShSrc = -1, locShSrcZ = -1, locShZMax = -1, locShHd = -1, locShScale = -1;
+     // queued shuffle sprites of one state, as owner-space quads per destination half (source half per vertex)
+-    std::vector<ShuffleVertex> shuffleQuads[2];
++    std::vector<ShuffleVertex> shuffleQuads[2]; struct ShuffleUnits { std::vector<ShuffleVertex> quads[2]; uint32_t maxX = 0, maxY = 0; int why = 0; }; std::map<std::array<uint32_t, 22>, ShuffleUnits> shuffleUnits; size_t shuffleUnitsVertices = 0; // Switch port: see tryShuffle
+     GSDrawState shuffleState{};
+     bool haveShuffle = false;
+     int shuffleWhy = 0; // debug: which tryShuffle check rejected the last sprite
+@@ -2435,28 +2435,28 @@
+         }
+         // map every 8x8 unit; the whole sprite is rejected if any unit does not land on one owner block
+         const uint32_t srcOwnerPsm = srcDepth ? 0x30u : 0x00u, srcFbp = srcDepth ? src->zbp : src->fbp;
+-        std::vector<ShuffleVertex> quads[2];
+-        uint32_t maxX = 0, maxY = 0;
+-        for (int y = y0; y < y1; y += 8)
+-            for (int x = x0; x < x1; x += 8)
+-            {
+-                uint32_t dx, dy, hd, sx, sy, hs;
+-                if (!unitToOwner(c.frame.psm, c.frame.fbp * 32u, c.frame.fbw, x, y, 0x00u, dst->fbp, dst->fbw, dx, dy, hd) ||
+-                    !unitToOwner(tpsm, c.tex0.tbp0, c.tex0.tbw, x + du, y + dv, srcOwnerPsm, srcFbp, src->fbw, sx, sy, hs))
+-                    { shuffleWhy = 12; return false; }
+-                if (dx + 8u > dst->pxW || dy + 8u > dst->pxH || sx + 8u > src->pxW || sy + 8u > src->pxH)
+-                    { shuffleWhy = 13; return false; }
+-                if (src == dst && !srcDepth && (sx != dx || sy != dy))
+-                    { shuffleWhy = 14; return false; } // would read texels that other quads of the pass write
+-                const float ox = static_cast<float>(sx) - static_cast<float>(dx), oy = static_cast<float>(sy) - static_cast<float>(dy);
+-                const float X0 = static_cast<float>(dx), Y0 = static_cast<float>(dy), X1 = X0 + 8.0f, Y1 = Y0 + 8.0f;
+-                std::vector<ShuffleVertex> &q = quads[hd];
+-                const float fhs = static_cast<float>(hs);
+-                q.insert(q.end(), {{X0, Y0, ox, oy, fhs}, {X1, Y0, ox, oy, fhs}, {X0, Y1, ox, oy, fhs},
+-                                   {X1, Y0, ox, oy, fhs}, {X1, Y1, ox, oy, fhs}, {X0, Y1, ox, oy, fhs}});
+-                maxX = std::max(maxX, dx + 8u);
+-                maxY = std::max(maxY, dy + 8u);
+-            }
++        // Switch port (gs-shuffle-cache.patch): the quads depend only on this key, and a game repeats its sprites every frame; kept, they cost a lookup.
++        const uint32_t sameTarget = (src == dst && !srcDepth) ? 1u : 0u, tw = c.tex0.tbw;
++        const std::array<uint32_t, 22> key{uint32_t(x0), uint32_t(y0), uint32_t(x1), uint32_t(y1), uint32_t(du), uint32_t(dv), c.tex0.tbp0, c.frame.fbp, tw, c.frame.fbw, tpsm,
++                                           c.frame.psm, dst->fbp, dst->fbw, dst->pxW, dst->pxH, srcOwnerPsm, srcFbp, src->fbw, src->pxW, src->pxH, sameTarget};
++        auto known = shuffleUnits.find(key);
++        if (known == shuffleUnits.end()) { if (shuffleUnitsVertices > 800000u || shuffleUnits.size() > 8192u) /* about 16 MB */ shuffleUnits.clear(), shuffleUnitsVertices = 0;
++            ShuffleUnits u; for (int y = y0; y < y1 && u.why == 0; y += 8)
++                for (int x = x0; x < x1 && u.why == 0; x += 8)
++                {
++                    uint32_t dx, dy, hd, sx, sy, hs;
++                    if (!unitToOwner(c.frame.psm, c.frame.fbp * 32u, c.frame.fbw, x, y, 0x00u, dst->fbp, dst->fbw, dx, dy, hd) || !unitToOwner(tpsm, c.tex0.tbp0, tw, x + du, y + dv, srcOwnerPsm, srcFbp, src->fbw, sx, sy, hs)) { u.why = 12; break; } if (dx + 8u > dst->pxW || dy + 8u > dst->pxH || sx + 8u > src->pxW || sy + 8u > src->pxH) { u.why = 13; break; }
++                    if (sameTarget != 0u && (sx != dx || sy != dy)) { u.why = 14; break; } // would read texels that other quads of the pass write
++                    const float ox = static_cast<float>(sx) - static_cast<float>(dx), oy = static_cast<float>(sy) - static_cast<float>(dy), fhs = static_cast<float>(hs);
++                    const float X0 = static_cast<float>(dx), Y0 = static_cast<float>(dy), X1 = X0 + 8.0f, Y1 = Y0 + 8.0f;
++                    u.quads[hd].insert(u.quads[hd].end(), {{X0, Y0, ox, oy, fhs}, {X1, Y0, ox, oy, fhs}, {X0, Y1, ox, oy, fhs}, {X1, Y0, ox, oy, fhs}, {X1, Y1, ox, oy, fhs}, {X0, Y1, ox, oy, fhs}});
++                    u.maxX = std::max(u.maxX, dx + 8u), u.maxY = std::max(u.maxY, dy + 8u);
++                }
++            if (u.why != 0) u.quads[0].clear(), u.quads[1].clear();
++            shuffleUnitsVertices += u.quads[0].size() + u.quads[1].size(), known = shuffleUnits.emplace(key, std::move(u)).first;
++        }
++        if (known->second.why != 0) { shuffleWhy = known->second.why; return false; }
++        const std::vector<ShuffleVertex> (&quads)[2] = known->second.quads; const uint32_t maxX = known->second.maxX, maxY = known->second.maxY;
+         // queue: one GL pass per state run
+         if (havePending)
+             flushPending();

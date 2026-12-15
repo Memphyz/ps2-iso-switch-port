@@ -1,0 +1,62 @@
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_stage.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_stage.cpp
+index 2447bfd..4b68169 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_stage.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_stage.cpp
+@@ -24,12 +24,14 @@ namespace
+ {
+     // Bound on queued bytes: enough for several XGKICK packets of a batch, small enough that the worker never
+     // runs a whole frame ahead of the GS frontend.
+-    constexpr size_t kMaxQueuedBytes = 4u << 20;
++    // Switch port (switch/gow/patches/gs-ring-cache.patch): 768 KB and a 1 MB ring, were 4 MB and 8 MB. A ring larger than
++    // the L2 (2 MB here) has every packet written to and read from RAM.
++    constexpr size_t kMaxQueuedBytes = 768u << 10;
+     // Ring size: the bound above plus record headers, padding and the unused end before a wrap.
+-    constexpr uint64_t kRingBytes = 8u << 20;
++    constexpr uint64_t kRingBytes = 1u << 20;
+     static_assert((kRingBytes & (kRingBytes - 1u)) == 0u, "ring offsets are masked");
+     // Larger packets (big image uploads) are queued as a heap copy, so a record always fits the ring.
+-    constexpr uint32_t kInlineMax = 1u << 20;
++    constexpr uint32_t kInlineMax = 128u << 10;
+ 
+     enum : uint32_t { kInline = 0u, kHeap = 1u, kWrap = 2u };
+     struct Record
+@@ -62,9 +64,12 @@ namespace
+         std::condition_variable space;  // producer waits for room
+         std::condition_variable idle;   // waitIdle
+         uint8_t *ring = nullptr;
+-        std::atomic<uint64_t> head{0};     // bytes written (producer)
+-        std::atomic<uint64_t> tail{0};     // bytes consumed (stage)
++        // Switch port: the producer's and the stage's fields on separate cache lines; both sides write theirs per packet
++        alignas(64) std::atomic<uint64_t> head{0}; // bytes written (producer)
++        uint64_t seenTail = 0;             // producer: `tail` as last read (it only grows)
++        alignas(64) std::atomic<uint64_t> tail{0}; // bytes consumed (stage)
+         std::atomic<bool> busy{false};     // the stage is processing records
++        alignas(64)
+         std::atomic<bool> sleeping{false}; // the stage waits on `work`
+         std::atomic<bool> producerWaiting{false};
+         std::atomic<int> idleWaiters{0};
+@@ -165,7 +170,11 @@ namespace
+     // Producer: returns once `target` (a head position) is at most a ring's size ahead of the consumer.
+     void waitSpace(Stage &s, uint64_t target)
+     {
+-        const auto fits = [&s, target] { return target - s.tail.load(std::memory_order_acquire) <= kRingBytes; };
++        if (target - s.seenTail <= kRingBytes) return;
++        const auto fits = [&s, target] {
++            s.seenTail = s.tail.load(std::memory_order_acquire);
++            return target - s.seenTail <= kRingBytes;
++        };
+         if (fits()) return;
+         const bool measure = s.capacityWait.enabled;
+         const auto began = measure ? GowQueueMetrics::Clock::now() : GowQueueMetrics::Clock::time_point{};
+@@ -243,8 +252,9 @@ namespace ps2_gs_stage
+         const uint64_t need = sizeof(Record) + bodyBytes(kind, size);
+         uint64_t head = s.head.load(std::memory_order_relaxed);
+         // the former queue's bound: wait while more than kMaxQueuedBytes are queued (a lone larger packet still goes)
+-        if (head != s.tail.load(std::memory_order_acquire))
+-            waitSpace(s, head + need + (kRingBytes - kMaxQueuedBytes));
++        if (const uint64_t bound = head + need + (kRingBytes - kMaxQueuedBytes);
++            bound - s.seenTail > kRingBytes && head != (s.seenTail = s.tail.load(std::memory_order_acquire)))
++            waitSpace(s, bound);
+         uint64_t offset = head & (kRingBytes - 1u);
+         if (offset + need > kRingBytes)
+         {

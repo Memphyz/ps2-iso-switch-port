@@ -1,0 +1,885 @@
+diff --git a/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h b/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
+index 74174e9..e0d2ff9 100644
+--- a/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
+@@ -12,6 +12,7 @@
+ #include <cfloat>
+ #include <cmath>
+ #include <cstdlib>
++#include <memory>
+ #include <unordered_map>
+ #include <vector>
+ #include <cstdint>
+@@ -243,6 +244,7 @@ struct VU1NativeCtx
+     bool chain = false;          // chaining allowed in this run (off while bisecting, GOW_VU1N_CHAIN=0)
+     uint64_t known0 = 0xFu, known1 = 0u; // clean VF lanes along the blocks run (see runNative)
+     uint64_t blocks = 0, pairs = 0;      // diagnostics, added to NativeState on exit
++    uint32_t regionResult = 0;           // Switch port: what a region that does not chain returns
+ };
+ 
+ // Return value of a native block: next pc in the low 16 bits; kEnded when the program finished; kBail when the exact
+@@ -267,6 +269,59 @@ constexpr uint32_t kVu1nDone = 0x20000000u;
+ #endif
+ using VU1NativeFn = uint32_t (*)(VU1NativeCtx &);
+ 
++// Switch port (switch/gow/patches/vu1n-regions.patch): regions. A region is a group of blocks of one microprogram that
++// jump to each other, compiled as one function (switch/gow/tools/vu1_regions.py): registers live in locals, and the
++// bookkeeping chain() does at every exit (history, flag rings) is kept in a small frame and written out only when control
++// leaves the region. Fast VU build only. GOW_VU1N_REGIONS=0 turns them off.
++struct VU1RBlock
++{
++    uint16_t pc, pairs;
++    uint8_t reader, macN, clipN; // reads entry flags; writers that can outlive the block (oldest first, the last is the newest)
++    uint8_t macPair[4], macMask[4], clipPair[4];
++};
++struct VU1RRange { uint16_t pc, words; const uint32_t *code; };
++struct VU1RDesc
++{
++    const VU1RBlock *blocks;
++    const VU1RRange *ranges; // the micro memory the region was compiled from
++    const uint16_t *entries; // indices of the blocks it can be entered at
++    uint16_t blockCount, rangeCount, entryCount;
++    uint32_t pairs;
++    VU1NativeFn fn;
++};
++struct VU1RMemo { const uint8_t *predCyc, *cyc; uint32_t predId, id, epoch, scalar; };
++struct VU1RAt { const void *bt; const VU1TailDesc *tail; }; // what leaving a region needs of a block (bt: BlockTiming)
++struct VU1RInst // a region in one NativeState; the tables it points to live as long as that state
++{
++    std::vector<VU1RAt> at; // per block, packed: the slots are 128 bytes apart and mostly out of the caches
++    const VU1RDesc *desc = nullptr;
++    bool active = false, built = false;
++    std::vector<const uint8_t *> idle;
++    std::vector<uint32_t> len;
++    std::vector<VU1RMemo> memo;
++    std::vector<unsigned char> slots; // the members' slots as set up the first time (NativeState::Slot, incomplete here)
++};
++struct VU1RBlk { const uint8_t *cyc; uint64_t start; uint32_t k, id; };
++struct VU1RMac { __m128 q[4]; const uint8_t *cyc; uint64_t start; uint32_t k; };
++struct VU1RClip { uint32_t c[4]; const uint8_t *cyc; uint64_t start; uint32_t k; };
++struct VU1RFrame
++{
++    VU1RBlk blk[16];
++    VU1RMac mac[8];
++    VU1RClip clip[8];
++    uint32_t c, cBase, mc, mBase, cc, kBase; // counts, and how many of each are written out already
++};
++void vu1nRegisterRegion(const VU1RDesc *desc);
++// VU registers in locals: one __m128 per VF, so the compiler keeps them in registers (VU1State's float arrays may alias
++// VU memory and are reloaded after every store).
++struct VU1RState
++{
++    __m128 vf[32], acc;
++    int32_t vi[16];
++    float q, p, i;
++    uint32_t status, top, itop;
++};
++
+ // Registered by the generated tables: key = FNV-1a over (pc, block words), see vu1n::blockKey. pairs: block length in the
+ // low 16 bits, bit 16 set when the block reads MAC/clip flags written before it (it then needs exact entry timing).
+ void vu1nRegisterBlock(uint64_t key, VU1NativeFn fn, uint32_t pairs, const VU1TailDesc *tail);
+@@ -338,6 +393,7 @@ struct VU1Interpreter::NativeState
+         alignas(64) const BlockTiming *memoPred = nullptr;
+         const uint8_t *memoCyc = nullptr;
+         uint32_t memoPredId = 0, memoId = 0;
++        uint32_t memoScalar = 0; // Switch port: scalarKey() the memo was made with
+         uint64_t laneGen[2] = {}, laneKeep[2] = {};
+     };
+     static_assert(sizeof(Slot) == 128);
+@@ -356,6 +412,15 @@ struct VU1Interpreter::NativeState
+     // Every lane of the exact engine's readiness arrays is ready by arraysReadyBy (the arrays are cleared at every program
+     // start; recomputed at native entry when the exact engine ran since the last native exit at exitCycle).
+     uint64_t arraysReadyBy = 0, exitCycle = ~0ull;
++    // Switch port: regions (VU1RDesc). regionAt / regionK: the active region each entry pc runs and its block index there.
++    std::unordered_map<const VU1RDesc *, std::unique_ptr<VU1RInst>> regions;
++    VU1RInst *regionAt[2048] = {};
++    uint16_t regionK[2048] = {};
++    uint16_t extent[2048] = {}; // per slot set up: pairs + 1 (what codeChanged compares), else 0; kept apart from the slots
++    VU1FlagTail regionTails[64];
++    uint32_t regionTailNext = 0, timingEpoch = 1; // epoch: a cached timing table was replaced (VU1RMemo)
++    bool regionBusy = false;
++    std::vector<uint16_t> regionMiss; // entry pcs none of whose regions matched the micro memory: looked up again when it changes
+     std::vector<uint16_t> sig; // scratch: (lane << 8 | slack) of the in-flight lanes a block reads
+     using FlagRing = VU1FlagRing;
+     FlagRing macRing, clipRing;
+@@ -471,6 +536,32 @@ struct VU1NativeAccess
+                            const uint8_t *data, uint32_t dataSize, uint32_t maxCycles);
+     static int replayTasks(const char *path, unsigned repetitions, bool exact);
+     static uint64_t taskDigest(VU1Interpreter &vu, const void *record, bool exact, uint64_t &ns, uint64_t &blocks);
++    // Switch port: regions (VU1RDesc)
++    static const VU1RInst &regionOf(VU1NativeCtx &n);
++    static uint32_t regionIndex(VU1NativeCtx &n);
++    static bool regionStop(VU1NativeCtx &n, uint64_t end);
++    // What a block's entry timing takes from the FDIV / EFU units: the cycles still missing at its first read of each
++    // (0: none, or not read), as blockTiming's signature. Part of the memo keys, so blocks reading Q / P are memoised too.
++    static uint32_t scalarKey(const VU1Interpreter &vu, const VU1Interpreter::NativeState::BlockTiming &bt, uint64_t start);
++    static bool regionCommitDue(VU1NativeCtx &n, uint64_t end);
++    static void regionCommit(VU1NativeCtx &n, VU1RState &s, uint64_t end);
++    static void regionFdiv(VU1NativeCtx &n, const VU1RState &s, uint64_t ready);
++    static void regionClipChain(VU1NativeCtx &n, uint32_t clip);
++    static void regionCycle(VU1NativeCtx &n, uint64_t cycle);
++    static void regionEfu(VU1NativeCtx &n, VU1RState &s, uint64_t start, uint32_t pc, uint32_t lower, uint32_t upper);
++    template <uint32_t Op>
++    static void regionEfuOp(VU1NativeCtx &n, VU1RState &s, uint64_t start, __m128 v, int lane);
++    static void regionSlot(VU1Interpreter::NativeState &ns, uint32_t at);
++    static uint32_t regionMacAt(VU1NativeCtx &n, const VU1RFrame &f, const VU1RBlock *blocks, uint64_t at);
++    static uint32_t regionClipAt(VU1NativeCtx &n, const VU1RFrame &f, const VU1RBlock *blocks, uint64_t at);
++    static const uint8_t *regionTiming(VU1NativeCtx &n, VU1RFrame &f, const VU1RInst &r, uint32_t k, uint32_t edge, uint64_t start, uint32_t &id);
++    static const uint8_t *regionTimingFull(VU1NativeCtx &n, VU1RFrame &f, const VU1RInst &r, uint32_t k, uint32_t edge, uint64_t start, uint32_t &id);
++    static void regionFlushFlags(VU1NativeCtx &n, VU1RFrame &f, const VU1RInst &r);
++    static void regionFlushHist(VU1NativeCtx &n, VU1RFrame &f, const VU1RInst &r, uint32_t upTo);
++    static void regionLeave(VU1NativeCtx &n, VU1RFrame &f, const VU1RInst &r);
++    // builtOnly: only a region set up before (its slots are kept); true when one is active for pc
++    static bool regionSetup(VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, uint32_t pc, bool builtOnly);
++    static void regionsInvalidate(VU1Interpreter::NativeState &ns, const uint16_t *changedBefore); // null: everything changed
+     static constexpr size_t kSlotSize = sizeof(VU1Interpreter::NativeState::Slot); // gow-native-pc: kVu1JitAbi
+     static unsigned long long nativeBlocksRun(const VU1Interpreter &vu); // gow-native-pc: tests (blocks run natively)
+ };
+@@ -674,6 +765,15 @@ namespace vu1n
+     VU1N_INLINE void stAcc(VU1State &s, __m128 v) { _mm_storeu_ps(s.acc, v); }
+     template <int C>
+     VU1N_INLINE __m128 bc(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(C, C, C, C)); }
++    // Switch port: the crossed operands of OPMULA / OPMSUB (x: y*z, y: z*x, z: x*y; w is not written), the R register ops
++    VU1N_INLINE __m128 yzx(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 0, 2, 1)); }
++    VU1N_INLINE __m128 zxy(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 1, 0, 2)); }
++    VU1N_INLINE __m128 rget(uint32_t r) { return _mm_castsi128_ps(_mm_set1_epi32(static_cast<int>(r))); }
++    VU1N_INLINE __m128 rnext(uint32_t &r)
++    {
++        r = (((r << 1) ^ ((r >> 4) & 1u) ^ ((r >> 22) & 1u)) & 0x007FFFFFu) | 0x3F800000u;
++        return rget(r);
++    }
+     VU1N_INLINE __m128 clampv(__m128 r)
+     {
+         return _mm_min_ps(_mm_max_ps(r, _mm_set1_ps(-FLT_MAX)), _mm_set1_ps(FLT_MAX));
+@@ -684,6 +784,16 @@ namespace vu1n
+     // block ended (macValRt) and the generated blocks' static mask (macVal).
+     VU1N_INLINE uint32_t macBits(__m128 r, uint32_t m)
+     {
++#if defined(__aarch64__)
++        // Switch port: the three lane tests carry their flag's final bit, so one horizontal add and no table lookups.
++        const uint32x4_t bits = vreinterpretq_u32_m128(r);
++        const uint32x4_t mag = vbicq_u32(bits, vdupq_n_u32(kSignMask));
++        const uint32x4_t weight = {8u, 4u, 2u, 1u};
++        const uint32x4_t zero = vandq_u32(vceqzq_u32(mag), weight);
++        const uint32x4_t sign = vandq_u32(vcltzq_s32(vreinterpretq_s32_u32(bits)), vshlq_n_u32(weight, 4));
++        const uint32x4_t over = vandq_u32(vcgeq_u32(mag, vdupq_n_u32(kFloatMaxBits)), vshlq_n_u32(weight, 12));
++        return vaddvq_u32(vorrq_u32(vorrq_u32(zero, sign), over)) & (static_cast<uint32_t>(kRev4[m]) * 0x1011u);
++#endif
+         const __m128i b = _mm_castps_si128(r);
+         const __m128i abs = _mm_and_si128(b, _mm_set1_epi32(static_cast<int>(kAbsMask)));
+         const int z = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(abs, _mm_setzero_si128()))) & m;
+@@ -1021,4 +1131,241 @@ inline VU1Interpreter::NativeState::Slot *VU1NativeAccess::chain(VU1NativeCtx &n
+ #pragma float_control(pop)
+ #endif
+ 
++// --- regions (see VU1RDesc) ------------------------------------------------------------------------------------------
++namespace vu1n
++{
++    // the block helpers over VU1RState: same results as the VU1State ones of the fast build
++    VU1N_INLINE __m128 ld(const VU1RState &s, int r) { return s.vf[r]; }
++    VU1N_INLINE __m128 ldAcc(const VU1RState &s) { return s.acc; }
++    template <int M>
++    VU1N_INLINE void stf(__m128 &p, __m128 v)
++    {
++        if constexpr (M == 15)
++            p = v;
++        else if constexpr (M != 0)
++            p = _mm_blend_ps(p, v, M);
++    }
++    VU1N_INLINE float laneOf(__m128 v, int c)
++    {
++        switch (c)
++        {
++        case 0: return lane<0>(v);
++        case 1: return lane<1>(v);
++        case 2: return lane<2>(v);
++        default: return lane<3>(v);
++        }
++    }
++    VU1N_INLINE int32_t compBits(const VU1RState &s, int reg, int comp)
++    {
++        uint32_t b;
++        const float f = laneOf(s.vf[reg], comp);
++        std::memcpy(&b, &f, 4);
++        return static_cast<int16_t>(b & 0xFFFFu);
++    }
++    VU1N_INLINE uint32_t clipVal(const VU1RState &s, int fs, int ft, uint32_t prev)
++    {
++        // as clipValv, with the six comparisons in vectors
++        const __m128 v = nrm(s.vf[fs]);
++        const __m128 w = _mm_set1_ps(std::fabs(laneOf(nrm(s.vf[ft]), 3)));
++        const __m128 nw = _mm_set1_ps(-std::fabs(laneOf(nrm(s.vf[ft]), 3)));
++        const __m128i gt = _mm_and_si128(_mm_castps_si128(_mm_cmpgt_ps(v, w)), _mm_setr_epi32(0x01, 0x04, 0x10, 0));
++        const __m128i lt = _mm_and_si128(_mm_castps_si128(_mm_cmplt_ps(v, nw)), _mm_setr_epi32(0x02, 0x08, 0x20, 0));
++        __m128i b = _mm_or_si128(gt, lt);
++#if defined(__aarch64__)
++        const uint32_t f = vaddvq_u32(vreinterpretq_u32_s64(b));
++#else
++        b = _mm_or_si128(b, _mm_shuffle_epi32(b, _MM_SHUFFLE(1, 0, 3, 2)));
++        b = _mm_or_si128(b, _mm_shuffle_epi32(b, _MM_SHUFFLE(2, 3, 0, 1)));
++        const uint32_t f = static_cast<uint32_t>(_mm_cvtsi128_si32(b));
++#endif
++        return ((prev << 6) | f) & kClipHistory;
++    }
++    template <int Shift, int M>
++    VU1N_INLINE void itof(VU1RState &s, int fs, int ft) { stf<M>(s.vf[ft], itofv<Shift>(s.vf[fs])); }
++    template <int Shift, int M>
++    VU1N_INLINE void ftoi(VU1RState &s, int fs, int ft) { stf<M>(s.vf[ft], ftoiv<Shift>(nrm(s.vf[fs]))); }
++    template <int M>
++    VU1N_INLINE void absOp(VU1RState &s, int fs, int ft) { stf<M>(s.vf[ft], absv(nrm(s.vf[fs]))); }
++    VU1N_INLINE void divOp(VU1RState &s, int fs, int fsf, int ft, int ftf) { s.q = divv(laneOf(s.vf[fs], fsf), laneOf(s.vf[ft], ftf)); }
++    VU1N_INLINE void sqrtOp(VU1RState &s, int ft, int ftf) { s.q = sqrtv(laneOf(s.vf[ft], ftf)); }
++    VU1N_INLINE void rsqrtOp(VU1RState &s, int fs, int fsf, int ft, int ftf) { s.q = rsqrtv(laneOf(s.vf[fs], fsf), laneOf(s.vf[ft], ftf)); }
++}
++
++VU1N_INLINE const VU1RInst &VU1NativeAccess::regionOf(VU1NativeCtx &n) { return *n.vu->m_native->regionAt[n.pc >> 3]; }
++VU1N_INLINE uint32_t VU1NativeAccess::regionIndex(VU1NativeCtx &n) { return n.vu->m_native->regionK[n.pc >> 3]; }
++VU1N_INLINE bool VU1NativeAccess::regionStop(VU1NativeCtx &n, uint64_t end)
++{
++    return n.vu->m_stopRequested || end >= static_cast<const VU1Interpreter::StepContext *>(n.context)->budgetEnd;
++}
++VU1N_INLINE bool VU1NativeAccess::regionCommitDue(VU1NativeCtx &n, uint64_t end) { return end >= n.vu->m_nextCommitCycle; }
++VU1N_INLINE void VU1NativeAccess::regionClipChain(VU1NativeCtx &n, uint32_t clip) { n.vu->m_workingClip = clip; }
++VU1N_INLINE void VU1NativeAccess::regionCycle(VU1NativeCtx &n, uint64_t cycle) { n.vu->m_cycle = cycle; }
++// scalarStart / commitDue for a region: Q and the status bits are in its locals
++VU1N_INLINE void VU1NativeAccess::regionFdiv(VU1NativeCtx &n, const VU1RState &s, uint64_t ready)
++{
++    VU1Interpreter &vu = *n.vu;
++    vu.m_fdiv.valid = true;
++    vu.m_fdiv.readyCycle = ready;
++    vu.m_fdiv.value = s.q;
++    vu.m_fdiv.statusDi = s.status & 0x30u;
++    if (ready < vu.m_nextCommitCycle)
++        vu.m_nextCommitCycle = ready;
++}
++VU1N_INLINE void VU1NativeAccess::regionCommit(VU1NativeCtx &n, VU1RState &s, uint64_t end)
++{
++    VU1Interpreter &vu = *n.vu;
++    uint64_t next = ~0ull;
++    if (vu.m_fdiv.valid)
++    {
++        if (vu.m_fdiv.readyCycle <= end)
++        {
++            s.q = vu.m_fdiv.value;
++            const uint32_t di = vu.m_fdiv.statusDi & 0x30u;
++            s.status = (s.status & 0xFCFu) | di | (di << 6);
++            vu.m_fdiv.valid = false;
++        }
++        else
++            next = vu.m_fdiv.readyCycle;
++    }
++    for (VU1Interpreter::ScalarPipelineEntry &e : vu.m_efu)
++        if (e.valid)
++        {
++            if (e.readyCycle <= end)
++                s.p = e.value, e.valid = false;
++            else if (e.readyCycle < next)
++                next = e.readyCycle;
++        }
++    vu.m_nextCommitCycle = next;
++}
++// An EFU instruction (or WAITP) through callLower: what it reads and writes passes through VU1State (the generated code
++// stored the VF operand there).
++VU1N_INLINE void VU1NativeAccess::regionEfu(VU1NativeCtx &n, VU1RState &s, uint64_t start, uint32_t pc, uint32_t lower, uint32_t upper)
++{
++    VU1State &g = *n.s;
++    g.q = s.q, g.p = s.p, g.status = s.status;
++    n.vu->m_cycle = start;
++    callLower(n, pc, lower, upper);
++    s.q = g.q, s.p = g.p, s.status = g.status;
++}
++// The EFU instructions without a polynomial, computed in place: the interpreter's formulas (execLower) and queueP. P takes
++// its new value at once, as commitValuesKeepTiming left it; the entry in m_efu keeps the timing.
++template <uint32_t Op>
++VU1N_INLINE void VU1NativeAccess::regionEfuOp(VU1NativeCtx &n, VU1RState &s, uint64_t start, __m128 v, int lane)
++{
++    const auto operand = [](float x) {
++        uint32_t b;
++        std::memcpy(&b, &x, 4);
++        if ((b & vu1n::kExpMask) == vu1n::kExpMask)
++            b = (b & vu1n::kSignMask) | vu1n::kFloatMaxBits;
++        std::memcpy(&x, &b, 4);
++        return x;
++    };
++    float value;
++    uint32_t latency;
++    if constexpr (Op == 0x70u || Op == 0x71u || Op == 0x72u || Op == 0x73u)
++    {
++        const float x = operand(vu1n::laneOf(v, 0)), y = operand(vu1n::laneOf(v, 1)), z = operand(vu1n::laneOf(v, 2));
++        value = x * x + y * y + z * z;
++        if constexpr (Op >= 0x72u)
++            value = __builtin_sqrtf(value);
++        if constexpr ((Op & 1u) != 0u)
++            value = value != 0.0f ? 1.0f / value : value;
++        latency = Op == 0x70u ? 11u : Op == 0x73u ? 24u : 18u;
++    }
++    else
++    {
++        static_assert(Op == 0x78u || Op == 0x79u || Op == 0x7Au);
++        value = operand(vu1n::laneOf(v, lane));
++        if constexpr (Op != 0x7Au)
++            value = value >= 0.0f ? __builtin_sqrtf(value) : value;
++        if constexpr (Op == 0x79u)
++            value = value > 0.0f ? 1.0f / value : value;
++        if constexpr (Op == 0x7Au)
++            value = value != 0.0f ? 1.0f / value : value;
++        latency = Op == 0x79u ? 18u : 12u;
++    }
++    uint32_t bits;
++    std::memcpy(&bits, &value, 4);
++    const uint32_t exponent = bits & vu1n::kExpMask;
++    if (exponent == 0u) // VU1Interpreter::normalizeResult
++        bits &= vu1n::kSignMask;
++    else if (exponent == vu1n::kExpMask)
++        bits = (bits & vu1n::kSignMask) | vu1n::kFloatMaxBits;
++    std::memcpy(&value, &bits, 4);
++    VU1Interpreter &vu = *n.vu;
++    vu.m_cycle = start;
++    for (VU1Interpreter::ScalarPipelineEntry &e : vu.m_efu)
++        if (!e.valid)
++        {
++            e.valid = true;
++            e.readyCycle = start + latency;
++            e.value = value;
++            if (e.readyCycle < vu.m_nextCommitCycle)
++                vu.m_nextCommitCycle = e.readyCycle;
++            vu.m_efuResourceReady = start + latency - 1u;
++            break;
++        }
++    for (const VU1Interpreter::ScalarPipelineEntry &e : vu.m_efu)
++        if (e.valid)
++            s.p = e.value;
++}
++// The newest flag writer visible at cycle `at`: the region's own ones, then the rings (as they were when it was entered).
++VU1N_INLINE uint32_t VU1NativeAccess::regionMacAt(VU1NativeCtx &n, const VU1RFrame &f, const VU1RBlock *blocks, uint64_t at)
++{
++    for (uint32_t i = f.mc; i != f.mBase && f.mc - i < 8u; --i)
++    {
++        const VU1RMac &w = f.mac[(i - 1u) & 7u];
++        const VU1RBlock &b = blocks[w.k];
++        for (uint32_t j = b.macN; j-- > 0u;)
++            if (w.start + w.cyc[b.macPair[j]] + VU1Interpreter::kFmacLatency <= at)
++                return vu1n::macValRt(w.q[j], b.macMask[j]);
++    }
++    return ringAt(*n.macRing, at);
++}
++VU1N_INLINE uint32_t VU1NativeAccess::regionClipAt(VU1NativeCtx &n, const VU1RFrame &f, const VU1RBlock *blocks, uint64_t at)
++{
++    for (uint32_t i = f.cc; i != f.kBase && f.cc - i < 8u; --i)
++    {
++        const VU1RClip &w = f.clip[(i - 1u) & 7u];
++        const VU1RBlock &b = blocks[w.k];
++        for (uint32_t j = b.clipN; j-- > 0u;)
++            if (w.start + w.cyc[b.clipPair[j]] + VU1Interpreter::kFmacLatency <= at)
++                return w.c[j];
++    }
++    return ringAt(*n.clipRing, at);
++}
++VU1N_INLINE uint32_t VU1NativeAccess::scalarKey(const VU1Interpreter &vu, const VU1Interpreter::NativeState::BlockTiming &bt, uint64_t start)
++{
++    if (bt.scalarRead == 0u)
++        return 0u;
++    uint64_t ready[3] = {vu.m_fdiv.valid ? vu.m_fdiv.readyCycle : 0u, vu.m_efuResourceReady, 0u};
++    for (const VU1Interpreter::ScalarPipelineEntry &e : vu.m_efu)
++        if (e.valid && e.readyCycle > ready[2])
++            ready[2] = e.readyCycle;
++    uint32_t key = 0u;
++    for (uint32_t k = 0; k < 3u; ++k)
++        if ((bt.scalarRead & (1u << k)) && ready[k] > start + bt.scalarAt[k])
++        {
++            const uint64_t missing = ready[k] - start - bt.scalarAt[k];
++            key |= static_cast<uint32_t>(missing < 255u ? missing : 255u) << (k * 8u);
++        }
++    return key;
++}
++// Entry timing of a block that reads older flags, entered from inside the region: the same predicate as vu1nMemoTry, with
++// one memo per region edge.
++VU1N_INLINE const uint8_t *VU1NativeAccess::regionTiming(VU1NativeCtx &n, VU1RFrame &f, const VU1RInst &r, uint32_t k, uint32_t edge,
++                                                         uint64_t start, uint32_t &id)
++{
++    const VU1Interpreter::NativeState &ns = *n.vu->m_native;
++    const VU1RMemo &m = r.memo[edge];
++    const VU1RBlk &p = f.blk[(f.c - 1u) & 15u];
++    if (m.predCyc == p.cyc && m.predId == p.id && m.epoch == ns.timingEpoch && start - p.start >= ns.maxLat && ns.arraysReadyBy <= start &&
++        m.scalar == scalarKey(*n.vu, *static_cast<const VU1Interpreter::NativeState::BlockTiming *>(r.at[k].bt), start)) [[likely]]
++    {
++        id = m.id;
++        return m.cyc;
++    }
++    return regionTimingFull(n, f, r, k, edge, start, id);
++}
++
+ #endif
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
+index d3a7324..2c8bccd 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
++++ b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
+@@ -547,14 +547,14 @@ void VU1NativeAccess::syncInflight(VU1Interpreter &vu)
+ namespace
+ {
+ template <typename NS>
+-bool vu1nMemoTry(const NS &ns, const typename NS::Slot &sl, uint64_t start, const uint8_t *&cyc, uint32_t &cycId)
++bool vu1nMemoTry(const VU1Interpreter &vu, const NS &ns, const typename NS::Slot &sl, uint64_t start, const uint8_t *&cyc, uint32_t &cycId)
+ {
+     if (!sl.memoable || !sl.memoCyc || ns.histCount == 0u)
+         return false;
+     const typename NS::Hist *pred = &ns.hist[(ns.histNext + NS::kHist - 1u) % NS::kHist];
+     if (pred->end != start || pred->end - pred->start < ns.maxLat || ns.arraysReadyBy > start)
+         return false;
+-    if (sl.memoPred != pred->bt || sl.memoPredId != pred->cycId)
++    if (sl.memoPred != pred->bt || sl.memoPredId != pred->cycId || sl.memoScalar != VU1NativeAccess::scalarKey(vu, *sl.bt, start))
+         return false;
+     cyc = sl.memoCyc;
+     cycId = sl.memoId;
+@@ -584,7 +584,7 @@ const uint8_t *VU1NativeAccess::blockTiming(VU1Interpreter &vu, VU1Interpreter::
+     static const bool btDiag = std::getenv("GOW_VU1_COST") != nullptr; // patch 65: which path the entry-flag state takes
+     const uint64_t start = vu.m_cycle;
+     const uint8_t *memoCyc = nullptr;
+-    if (vu1nMemoTry(ns, sl, start, memoCyc, cycId))
++    if (vu1nMemoTry(vu, ns, sl, start, memoCyc, cycId))
+     {
+         if (btDiag)
+             ++vu1cost::counters.btMemo;
+@@ -595,9 +595,10 @@ const uint8_t *VU1NativeAccess::blockTiming(VU1Interpreter &vu, VU1Interpreter::
+                         ns.arraysReadyBy <= start;
+     const NS::BlockTiming *predBt = memoOk ? pred->bt : nullptr;
+     const uint32_t predId = memoOk ? pred->cycId : 0u;
++    const uint32_t scalarState = scalarKey(vu, bt, start);
+     const auto remember = [&](const uint8_t *cyc, uint32_t id) {
+         if (predBt)
+-            sl.memoPred = predBt, sl.memoPredId = predId, sl.memoCyc = cyc, sl.memoId = id;
++            sl.memoScalar = scalarState, sl.memoPred = predBt, sl.memoPredId = predId, sl.memoCyc = cyc, sl.memoId = id;
+         cycId = id;
+         return cyc;
+     };
+@@ -696,6 +697,7 @@ const uint8_t *VU1NativeAccess::blockTiming(VU1Interpreter &vu, VU1Interpreter::
+     slot.sig = ns.sig;
+     slot.cyc = std::move(cyc);
+     slot.id = ns.nextCycId++;
++    ++ns.timingEpoch;
+     for (NS::Slot &other : ns.slots) // may point into the cache slot replaced here
+         if (other.bt == &bt)
+             other.memoCyc = nullptr;
+@@ -827,6 +829,8 @@ void VU1NativeAccess::codeChanged(VU1Interpreter::NativeState &ns, const uint8_t
+     {
+         for (NS::Slot &sl : ns.slots)
+             sl.known = false;
++        std::memset(ns.extent, 0, sizeof(ns.extent));
++        regionsInvalidate(ns, nullptr);
+         std::memcpy(ns.code, code, sizeof(ns.code));
+         ns.codeValid = true;
+         return;
+@@ -834,24 +838,39 @@ void VU1NativeAccess::codeChanged(VU1Interpreter::NativeState &ns, const uint8_t
+     // changedBefore[i]: changed pairs among 0..i-1 (prefix count), so a slot's range test is one subtraction
+     thread_local uint16_t changedBefore[kPairs + 1];
+     uint32_t changed = 0;
+-    for (uint32_t i = 0; i < kPairs; ++i)
++    // Switch port: a swap replaces a few overlays of the 16 KB, so equal 64-byte pieces are skipped whole, and the slots
++    // (256 KB) are visited only where their extent (a packed table) says that the code changed.
++    static_assert(kPairs % 8u == 0u);
++    for (uint32_t i = 0; i < kPairs; i += 8u)
+     {
+-        changedBefore[i] = static_cast<uint16_t>(changed);
+-        changed += std::memcmp(ns.code + i * 8u, code + i * 8u, 8u) != 0;
++        uint64_t a[8], b[8], differ = 0u;
++        std::memcpy(a, ns.code + i * 8u, sizeof(a));
++        std::memcpy(b, code + i * 8u, sizeof(b));
++        for (uint32_t k = 0; k < 8u; ++k)
++            differ |= a[k] ^ b[k];
++        if (differ == 0u)
++        {
++            for (uint32_t k = 0; k < 8u; ++k)
++                changedBefore[i + k] = static_cast<uint16_t>(changed);
++            continue;
++        }
++        for (uint32_t k = 0; k < 8u; ++k)
++        {
++            changedBefore[i + k] = static_cast<uint16_t>(changed);
++            changed += a[k] != b[k];
++        }
++        std::memcpy(ns.code + i * 8u, b, sizeof(b));
+     }
+     changedBefore[kPairs] = static_cast<uint16_t>(changed);
+     if (changed == 0u)
+         return;
+     for (uint32_t i = 0; i < kPairs; ++i)
+     {
+-        NS::Slot &sl = ns.slots[i];
+-        if (!sl.known)
+-            continue;
+-        const uint32_t end = std::min<uint32_t>(kPairs, i + sl.pairs + 1u); // the pair after the block ends the scan
+-        if (changedBefore[end] != changedBefore[i])
+-            sl.known = false;
++        const uint32_t extent = ns.extent[i]; // the pair after the block ends the scan
++        if (extent != 0u && changedBefore[std::min<uint32_t>(kPairs, i + extent)] != changedBefore[i])
++            ns.slots[i].known = false, ns.extent[i] = 0u;
+     }
+-    std::memcpy(ns.code, code, sizeof(ns.code));
++    regionsInvalidate(ns, changedBefore);
+ }
+ 
+ // gow-native-pc (patch 65): the opcode mix of a block, from the exact engine's decoder (so the categories mean the same
+@@ -946,6 +965,8 @@ VU1Interpreter::NativeState::Slot &VU1NativeAccess::slotFor(VU1Interpreter &vu,
+ #endif
+     VU1Interpreter::NativeState &ns = *vu.m_native;
+     VU1Interpreter::NativeState::Slot &sl = ns.slots[pc >> 3];
++    if (!sl.known && regionSetup(vu, code, codeSize, pc, true))
++        return sl;
+     if (!sl.known)
+     {
+         uint32_t words[128];
+@@ -954,6 +975,7 @@ VU1Interpreter::NativeState::Slot &VU1NativeAccess::slotFor(VU1Interpreter &vu,
+         sl = {};
+         sl.known = true;
+         sl.pairs = static_cast<uint16_t>(count);
++        ns.extent[pc >> 3] = static_cast<uint16_t>(count + 1u);
+         if (count != 0u)
+         {
+             if (vu1op::enabled()) // patch 65: static opcode mix of this block (dynamic counts are added per execution)
+@@ -1030,7 +1052,7 @@ VU1Interpreter::NativeState::Slot &VU1NativeAccess::slotFor(VU1Interpreter &vu,
+                 sl.idleEnd = static_cast<uint16_t>(sl.idle[count - 1u] + 1u);
+                 sl.bt = &bt;
+                 sl.readsEntryFlags = bt.readsEntryFlags;
+-                sl.memoable = bt.scalarRead == 0u;
++                sl.memoable = true; // Switch port: FDIV / EFU state is in the memo key (scalarKey)
+                 sl.tail = it->second.tail;
+                 if (const VU1NativeLanes *lz = fastBlock ? nullptr : it->second.lanes)
+                     for (uint32_t w = 0; w < 2u; ++w)
+@@ -1054,6 +1076,8 @@ VU1Interpreter::NativeState::Slot &VU1NativeAccess::slotFor(VU1Interpreter &vu,
+                 if (vu1jit::Compiler *jc = vu1jit::Compiler::get()) // gow-native-pc: compile it in the background
+                     jc->noteMiss(code, ns.codeChanges, ns.jitQueuedAt, ns.jitHash, pc);
+             }
++            if (sl.fn)
++                regionSetup(vu, code, codeSize, pc, false);
+         }
+     }
+     return sl;
+@@ -1092,6 +1116,288 @@ void VU1NativeAccess::recordMissHead(uint32_t pc)
+     }
+ }
+ 
++// --- regions (Switch port, see VU1RDesc in ps2_vu1_native.h) ----------------------------------------------------------
++namespace
++{
++    std::unordered_map<uint32_t, std::vector<const VU1RDesc *>> &regionRegistry() // by entry pc
++    {
++        static std::unordered_map<uint32_t, std::vector<const VU1RDesc *>> registry;
++        return registry;
++    }
++}
++
++void vu1nRegisterRegion(const VU1RDesc *desc)
++{
++    for (uint32_t i = 0; i < desc->entryCount; ++i)
++    {
++        auto &list = regionRegistry()[desc->blocks[desc->entries[i]].pc];
++        list.push_back(desc);
++        std::sort(list.begin(), list.end(), [](const VU1RDesc *a, const VU1RDesc *b) { return a->pairs > b->pairs; });
++    }
++}
++
++// Slot setup of a region's entry pc: if the micro memory holds the code of a region, its entries run it.
++// The slot of an entry of the active region there, set up when something first asks for it.
++void VU1NativeAccess::regionSlot(VU1Interpreter::NativeState &ns, uint32_t at)
++{
++    using Slot = VU1Interpreter::NativeState::Slot;
++    static_assert(std::is_trivially_copyable_v<Slot>);
++    const VU1RInst &inst = *ns.regionAt[at];
++    Slot &sl = ns.slots[at];
++    std::memcpy(static_cast<void *>(&sl), inst.slots.data() + ns.regionK[at] * sizeof(Slot), sizeof(Slot));
++    sl.fn = inst.desc->fn;
++    ns.extent[at] = static_cast<uint16_t>(sl.pairs + 1u);
++}
++
++bool VU1NativeAccess::regionSetup(VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, uint32_t pc, bool builtOnly)
++{
++    static const bool on = [] { const char *v = std::getenv("GOW_VU1N_REGIONS"); return !(v && v[0] == '0'); }();
++    VU1Interpreter::NativeState &ns = *vu.m_native;
++    if (!on || !ns.fast || !ns.chain || ns.verifyLeft || ns.regionBusy || ns.diag || vu1op::enabled())
++        return false;
++    if (ns.regionAt[pc >> 3]) // active: its code was compared when it became so, and codeChanged ends it
++    {
++        regionSlot(ns, pc >> 3);
++        return true;
++    }
++    const auto found = regionRegistry().find(pc);
++    if (found == regionRegistry().end())
++        return false;
++    for (const VU1RDesc *d : found->second)
++    {
++        if (builtOnly)
++        {
++            const auto known = ns.regions.find(d);
++            if (known == ns.regions.end() || !known->second->built)
++                continue;
++        }
++        bool same = true;
++        for (uint32_t i = 0; same && i < d->rangeCount; ++i)
++            same = std::memcmp(code + d->ranges[i].pc, d->ranges[i].code, d->ranges[i].words * 4u) == 0;
++        if (!same)
++            continue;
++        auto &inst = ns.regions[d];
++        if (!inst)
++            inst = std::make_unique<VU1RInst>();
++        using Slot = VU1Interpreter::NativeState::Slot;
++        ns.regionBusy = true; // the member blocks' own slots
++        for (uint32_t k = 0; same && !inst->built && k < d->blockCount; ++k)
++        {
++            const VU1RBlock &b = d->blocks[k];
++            VU1Interpreter::NativeState::Slot &sl = slotFor(vu, code, codeSize, b.pc);
++            same = sl.fn && sl.pairs == b.pairs && sl.readsEntryFlags == (b.reader != 0u);
++            if (same)
++            {
++                inst->idle.push_back(sl.idle), inst->len.push_back(sl.idleEnd), inst->at.push_back({sl.bt, sl.tail});
++                const size_t at = inst->slots.size();
++                inst->slots.resize(at + sizeof(Slot));
++                Slot clean;
++                std::memcpy(static_cast<void *>(&clean), &sl, sizeof(Slot));
++                clean.memoPred = nullptr, clean.memoCyc = nullptr;
++                std::memcpy(inst->slots.data() + at, &clean, sizeof(Slot));
++            }
++        }
++        ns.regionBusy = false;
++        if (!same)
++        {
++            if (!inst->built)
++                ns.regions.erase(d);
++            continue;
++        }
++        if (!inst->built)
++        {
++            inst->desc = d;
++            inst->memo.assign(static_cast<size_t>(d->blockCount) * 2u, VU1RMemo{});
++            inst->built = true;
++        }
++        inst->active = true;
++        for (uint32_t i = 0; i < d->entryCount; ++i)
++        {
++            const uint32_t at = d->blocks[d->entries[i]].pc >> 3;
++            ns.regionAt[at] = inst.get();
++            ns.regionK[at] = d->entries[i];
++            if (ns.extent[at] != 0u) // set up already; the others when they are asked for (regionSlot)
++                ns.slots[at].fn = d->fn;
++        }
++        if (ns.regionAt[pc >> 3] && !ns.slots[pc >> 3].known)
++            regionSlot(ns, pc >> 3);
++        return true;
++    }
++    if (builtOnly)
++        return false;
++    ns.regionMiss.push_back(static_cast<uint16_t>(pc >> 3));
++    return false;
++}
++
++// New micro memory: a region with a block whose code changed no longer runs; its entries are set up again.
++void VU1NativeAccess::regionsInvalidate(VU1Interpreter::NativeState &ns, const uint16_t *changedBefore)
++{
++    for (const uint16_t at : ns.regionMiss)
++        ns.slots[at].known = false, ns.extent[at] = 0u;
++    ns.regionMiss.clear();
++    for (auto &[d, inst] : ns.regions)
++    {
++        if (!inst->active)
++            continue;
++        bool gone = changedBefore == nullptr;
++        for (uint32_t k = 0; !gone && k < d->rangeCount; ++k)
++            gone = changedBefore[(d->ranges[k].pc >> 3) + d->ranges[k].words / 2u] != changedBefore[d->ranges[k].pc >> 3];
++        if (!gone)
++            continue;
++        inst->active = false;
++        for (uint32_t i = 0; i < d->entryCount; ++i)
++        {
++            const uint32_t at = d->blocks[d->entries[i]].pc >> 3;
++            if (ns.regionAt[at] != inst.get())
++                continue;
++            ns.regionAt[at] = nullptr;
++            if (ns.extent[at] != 0u)
++                ns.slots[at].known = false, ns.extent[at] = 0u;
++        }
++    }
++}
++
++// The flag writers kept in the frame join the rings, as the blocks themselves would have pushed them.
++void VU1NativeAccess::regionFlushFlags(VU1NativeCtx &n, VU1RFrame &f, const VU1RInst &r)
++{
++    if (f.mBase == f.mc && f.kBase == f.cc)
++        return;
++    const VU1RBlock *const blocks = r.desc->blocks;
++    VU1Interpreter::NativeState &ns = *n.vu->m_native;
++    const uint8_t *const cyc = n.cyc;
++    const uint64_t start = n.start;
++    const auto tailFor = [&](const uint8_t *c, uint64_t at) -> VU1FlagTail & {
++        VU1FlagTail &t = ns.regionTails[ns.regionTailNext++ & 63u];
++        t.cyc = c;
++        t.start = at;
++        return t;
++    };
++    // Only the writers a later reader can still see: no read comes before f's last block began, so whatever is older than
++    // a writer visible by then is hidden. (The rings keep four, and no more of the older ones than that either.)
++    const uint64_t seen = f.blk[(f.c - 1u) & 15u].start;
++    const auto live = [&](const auto &ring, uint32_t base, uint32_t count, const auto &pairOf) {
++        uint32_t i = count;
++        while (i != base && count - i < 4u)
++        {
++            const auto &w = ring[--i & 7u];
++            if (w.start + w.cyc[pairOf(blocks[w.k])] + VU1Interpreter::kFmacLatency <= seen)
++                break;
++        }
++        return i;
++    };
++    f.mBase = live(f.mac, f.mBase, f.mc, [](const VU1RBlock &b) { return b.macPair[b.macN - 1u]; });
++    for (; f.mBase != f.mc; ++f.mBase)
++    {
++        const VU1RMac &w = f.mac[f.mBase & 7u];
++        const VU1RBlock &b = blocks[w.k];
++        const VU1FlagTail *tail = nullptr;
++        if (b.macN > 1u)
++        {
++            VU1FlagTail &t = tailFor(w.cyc, w.start);
++            t.desc = r.at[w.k].tail;
++            for (uint32_t j = 0; j + 1u < b.macN; ++j)
++                t.q[j] = w.q[j];
++            tail = &t;
++        }
++        n.start = w.start;
++        pushMacRaw(n, w.cyc[b.macPair[b.macN - 1u]], w.q[b.macN - 1u], b.macMask[b.macN - 1u], tail);
++    }
++    f.kBase = live(f.clip, f.kBase, f.cc, [](const VU1RBlock &b) { return b.clipPair[b.clipN - 1u]; });
++    for (; f.kBase != f.cc; ++f.kBase)
++    {
++        const VU1RClip &w = f.clip[f.kBase & 7u];
++        const VU1RBlock &b = blocks[w.k];
++        const VU1FlagTail *tail = nullptr;
++        if (b.clipN > 1u)
++        {
++            VU1FlagTail &t = tailFor(w.cyc, w.start);
++            t.desc = r.at[w.k].tail;
++            for (uint32_t j = 0; j + 1u < b.clipN; ++j)
++                t.c[j] = w.c[j];
++            tail = &t;
++        }
++        n.start = w.start;
++        pushClipTail(n, w.cyc[b.clipPair[b.clipN - 1u]], w.c[b.clipN - 1u], tail);
++    }
++    n.start = start;
++    n.cyc = cyc;
++}
++
++void VU1NativeAccess::regionFlushHist(VU1NativeCtx &n, VU1RFrame &f, const VU1RInst &r, uint32_t upTo)
++{
++    using NS = VU1Interpreter::NativeState;
++    NS &ns = *n.vu->m_native;
++    if (upTo - f.cBase > 15u) // older blocks hold nothing in flight
++        f.cBase = upTo - 15u;
++    // Blocks that ended maxLat cycles before the running one began hold nothing in flight (walkHistory stops at the first
++    // of them); one is kept, as the predecessor. A block ends where the next begins. While the exact engine's arrays still
++    // count, walkHistory wants every block since native entry.
++    const uint64_t now = f.blk[(f.c - 1u) & 15u].start;
++    if (ns.arraysReadyBy <= now)
++    {
++        uint32_t first = upTo;
++        while (first != f.cBase)
++        {
++            const uint32_t next = first--;
++            const uint64_t end = next == f.c ? ~0ull : f.blk[next & 15u].start;
++            if (end != ~0ull && end + ns.maxLat <= now)
++                break;
++        }
++        f.cBase = first;
++    }
++    for (; f.cBase != upTo; ++f.cBase)
++    {
++        const VU1RBlk &b = f.blk[f.cBase & 15u];
++        NS::Hist &h = ns.hist[ns.histNext];
++        h.bt = static_cast<const NS::BlockTiming *>(r.at[b.k].bt);
++        h.cyc = b.cyc;
++        h.start = b.start;
++        h.end = b.start + b.cyc[r.desc->blocks[b.k].pairs - 1u] + 1u;
++        h.cycId = b.id;
++        ns.histNext = (ns.histNext + 1u) & (NS::kHist - 1u);
++        ++ns.histCount;
++    }
++}
++
++const uint8_t *VU1NativeAccess::regionTimingFull(VU1NativeCtx &n, VU1RFrame &f, const VU1RInst &r, uint32_t k, uint32_t edge,
++                                                 uint64_t start, uint32_t &id)
++{
++    VU1Interpreter &vu = *n.vu;
++    VU1Interpreter::NativeState &ns = *vu.m_native;
++    const VU1RBlk p = f.blk[(f.c - 1u) & 15u];
++    regionFlushFlags(n, f, r);
++    regionFlushHist(n, f, r, f.c);
++    vu.m_cycle = start;
++    VU1Interpreter::NativeState::Slot &sl = ns.slots[r.desc->blocks[k].pc >> 3];
++    if (!sl.known)
++        regionSlot(ns, r.desc->blocks[k].pc >> 3);
++    const uint32_t scalar = scalarKey(vu, *sl.bt, start);
++    const uint8_t *cyc = blockTiming(vu, sl, id);
++    if (sl.memoable && start - p.start >= ns.maxLat && ns.arraysReadyBy <= start)
++        const_cast<VU1RInst &>(r).memo[edge] = VU1RMemo{p.cyc, cyc, p.id, id, ns.timingEpoch, scalar};
++    return cyc;
++}
++
++// Control leaves the region: everything but its last block becomes history, and that block the running one, as if the
++// blocks had chained (chain() / runNative then do its exit).
++void VU1NativeAccess::regionLeave(VU1NativeCtx &n, VU1RFrame &f, const VU1RInst &r)
++{
++    VU1Interpreter::NativeState &ns = *n.vu->m_native;
++    regionFlushFlags(n, f, r);
++    regionFlushHist(n, f, r, f.c - 1u);
++    const VU1RBlk &last = f.blk[(f.c - 1u) & 15u];
++    n.blocks += f.c - 1u;
++    const uint32_t at = r.desc->blocks[last.k].pc >> 3;
++    if (!ns.slots[at].known)
++        regionSlot(ns, at);
++    n.slot = &ns.slots[at];
++    n.pc = r.desc->blocks[last.k].pc;
++    n.cyc = last.cyc;
++    n.cycId = last.id;
++    n.start = last.start;
++    n.vu->m_cycle = last.start;
++}
++
+ // gow-native-pc: block chaining, see the declaration. The exit half is runNative's code after a block, the entry half its
+ // code before one; the entry half changes nothing until every condition runNative would handle itself has passed.
+ VU1Interpreter::NativeState::Slot *VU1NativeAccess::chainFull(VU1NativeCtx &n, uint32_t next) // Switch port: was chain()
+@@ -1214,7 +1520,7 @@ VU1Interpreter::NativeState::Slot *VU1NativeAccess::chainFull(VU1NativeCtx &n, u
+     const uint8_t *cyc;
+     if (!sl.readsEntryFlags)
+         cyc = sl.idle;
+-    else if (chainWarm && vu1nMemoTry(ns, sl, start, cyc, cycId)) // patch 76: memo hit, without the blockTiming call
++    else if (chainWarm && vu1nMemoTry(vu, ns, sl, start, cyc, cycId)) // patch 76: memo hit, without the blockTiming call
+     {
+         if (chainCost)
+             ++vu1cost::counters.btMemo;
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_tasks.inl b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_tasks.inl
+index d965eeb..a20d953 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_tasks.inl
++++ b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_tasks.inl
+@@ -154,9 +154,24 @@ int VU1NativeAccess::replayTasks(const char *path, unsigned repetitions, bool ex
+     std::fclose(f);
+     if (invalid || records.empty()) { std::fprintf(stderr, "[gow-vu1-replay] invalid_corpus=1\n"); return 2; }
+     unsigned differences = 0, index = 0, backendDifferences = 0;
++    // Switch port: VU1_SHARED=1 runs every task on one interpreter, as the game does: the micro memory changes between
++    // tasks, which exercises the invalidation of blocks and regions.
++    const bool shared = std::getenv("VU1_SHARED") != nullptr;
++    std::unique_ptr<VU1Interpreter::NativeState> sharedNative;
++    auto sharedVu = std::make_unique<VU1Interpreter>();
++    if (shared) sharedNative = std::make_unique<VU1Interpreter::NativeState>(), sharedVu->m_native = sharedNative.get();
++    if (shared) // everything set up once, as after a while in the game: first_us then shows what a swap costs
++        for (const auto &record : records) {
++            uint64_t ns = 0, blocks = 0;
++            codeChanged(*sharedVu->m_native, record.code);
++            (void)taskDigest(*sharedVu, &record, exact, ns, blocks);
++        }
+     for (const auto &record : records) {
+-        VU1Interpreter vu;
+-        auto native = std::make_unique<VU1Interpreter::NativeState>(); vu.m_native = native.get();
++        VU1Interpreter own;
++        std::unique_ptr<VU1Interpreter::NativeState> native;
++        if (!shared) native = std::make_unique<VU1Interpreter::NativeState>(), own.m_native = native.get();
++        VU1Interpreter &vu = shared ? *sharedVu : own;
++        if (shared) codeChanged(*vu.m_native, record.code);
+         const auto expected = exact ? record.exactHash : record.nativeHash;
+         uint64_t ns = 0, blocks = 0, firstNs = 0;
+         std::vector<uint64_t> warm;
