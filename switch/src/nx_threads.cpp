@@ -20,7 +20,11 @@
 #include <cstddef>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
+
+extern "C" char __start__[];
 
 namespace
 {
@@ -45,15 +49,84 @@ namespace
 
     void watch(int number, int core);
 
+    // NX_THREAD_CORES="<number>:<core>:<mask>,..." (env, read when the thread
+    // starts) gives thread <number> another preferred core and core mask, to
+    // try placements without rebuilding. Unset, every thread gets kCores.
+    bool placementFor(int number, int &core, uint32_t &mask)
+    {
+        const char *text = std::getenv("NX_THREAD_CORES");
+        while (text && *text)
+        {
+            int n = 0, c = 0;
+            unsigned m = 0;
+            if (std::sscanf(text, "%d:%d:%x", &n, &c, &m) == 3 && n == number)
+            {
+                core = c;
+                mask = m;
+                return true;
+            }
+            text = std::strchr(text, ',');
+            if (text)
+                ++text;
+        }
+        return false;
+    }
+
+    // NX_THREAD_PRIO="<number>:<priority>,..." (env, hex priority as Horizon
+    // counts it: lower runs first, 0x2C is the default) gives thread <number>
+    // another priority. A thread of a higher one takes the core from a lower
+    // one as soon as it is ready, which matters here: Horizon does not
+    // time-slice threads of one priority.
+    bool priorityFor(int number, int &priority)
+    {
+        const char *text = std::getenv("NX_THREAD_PRIO");
+        while (text && *text)
+        {
+            int n = 0;
+            unsigned p = 0;
+            if (std::sscanf(text, "%d:%x", &n, &p) == 2 && n == number)
+            {
+                priority = static_cast<int>(p);
+                return true;
+            }
+            text = std::strchr(text, ',');
+            if (text)
+                ++text;
+        }
+        return false;
+    }
+
     void *startOnCore(void *raw)
     {
-        const Start start = *static_cast<Start *>(raw);
+        Start start = *static_cast<Start *>(raw);
         delete static_cast<Start *>(raw);
         const uint32_t found = svcGetCurrentProcessorNumber();
-        const Result result = svcSetThreadCoreMask(CUR_THREAD_HANDLE, start.core, kCores);
+        uint32_t mask = kCores;
+        placementFor(start.number, start.core, mask);
+        const Result result = svcSetThreadCoreMask(CUR_THREAD_HANDLE, start.core, mask);
+        int priority = 0;
+        if (priorityFor(start.number, priority))
+        {
+            const Result set = svcSetThreadPriority(CUR_THREAD_HANDLE, static_cast<u32>(priority));
+            std::fprintf(stderr, "[nx] thread %d: priority 0x%x (%x)\n", start.number, priority, static_cast<unsigned>(set));
+        }
         watch(start.number, start.core);
-        std::fprintf(stderr, "[nx] thread %d: started on core %u, now prefers core %d of 1-2 (%x)\n", start.number, found,
-                     start.core, static_cast<unsigned>(result));
+        // What the thread runs, to tell the threads apart in the log: its
+        // entry, and for std::thread the vtable of the state object it gets
+        // (addr2line or nm on the ELF names the lambda). Offsets from the
+        // module's start.
+        uintptr_t vtable = 0;
+        MemoryInfo info{};
+        u32 page = 0;
+        const uintptr_t arg = reinterpret_cast<uintptr_t>(start.arg);
+        if (arg && (arg & 7u) == 0 && R_SUCCEEDED(svcQueryMemory(&info, &page, arg)) && (info.perm & Perm_R) &&
+            arg + 8 <= info.addr + info.size)
+            vtable = *reinterpret_cast<const uintptr_t *>(arg);
+        const uintptr_t base = reinterpret_cast<uintptr_t>(__start__);
+        std::fprintf(stderr, "[nx] thread %d: started on core %u, now prefers core %d of mask %x (%x) entry +0x%lx state +0x%lx\n",
+                     start.number, found, start.core, static_cast<unsigned>(mask), static_cast<unsigned>(result),
+                     static_cast<unsigned long>(reinterpret_cast<uintptr_t>(start.start) - base),
+                     static_cast<unsigned long>(vtable >= base ? vtable - base : 0));
         return start.start(start.arg);
     }
 }

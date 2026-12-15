@@ -552,6 +552,10 @@ def home_first_tile(a, steps=14):
     raise AgentError("o cursor não chegou ao primeiro ícone da tela inicial; nada foi aberto")
 
 
+HOME_ROW = 8  # tiles in the HOME menu's row, before "All Software"
+GRID_COLUMNS = 6  # of the "All Software" screen, in the same order
+
+
 def open_tile(a, steps, hold_r=False, wait=8.0):
     """From the HOME menu (cursor on the first tile), opens the tile `steps`
     to the right and returns the program id that came up, or None. With
@@ -560,9 +564,16 @@ def open_tile(a, steps, hold_r=False, wait=8.0):
     up: in hbmenu, A opens an NRO."""
     close_app(a)
     home_first_tile(a)
-    for _ in range(steps):
+    for _ in range(min(steps, HOME_ROW)):
         a.call("PRESS", "RIGHT", 100)
-        time.sleep(0.25)
+        time.sleep(0.4)
+    if steps >= HOME_ROW:
+        a.call("PRESS", "A", 150)
+        time.sleep(3)
+        row, column = divmod(steps, GRID_COLUMNS)
+        for key in ["DOWN"] * row + ["RIGHT"] * column:
+            a.call("PRESS", key, 100)
+            time.sleep(0.4)
     if hold_r:
         a.call("HOLD", "R")
         time.sleep(0.3)
@@ -608,11 +619,19 @@ def takeover(a, host, wait=8.0):
 def c_launch(a, args):
     """Opens a title as a normal app, confirming the user picker: the tile
     under the cursor plus --right, or with --title, the tile of that program
-    id (wrong tiles are opened and closed on the way)."""
+    id, found by the order APPS gives."""
     if args.title:
-        got = open_title(a, lambda t: t == args.title.upper())
-        if not got:
-            sys.exit(f"{args.title} não está entre os primeiros ícones da tela inicial")
+        want = args.title.upper()
+        if app_running(a):
+            sys.exit(f"há um aplicativo aberto ({a.text('APP').strip()}): feche antes")
+        # APPS lists the titles in the HOME menu's own order, so the tile is
+        # known and no other title is opened on the way.
+        ids = [line.split("\t")[0].strip().upper() for line in a.text("APPS").splitlines()]
+        if want not in ids:
+            sys.exit(f"{want} não está instalado; nada foi aberto")
+        got = open_tile(a, ids.index(want), wait=15)
+        if got != want:
+            sys.exit(f"abriu {got or 'nada'} em vez de {want}: veja a tela com 'shot'")
     elif not open_tile(a, args.right, wait=15):
         sys.exit("nenhum aplicativo abriu: veja a tela com 'shot'")
     print(a.text("APP"))
@@ -959,7 +978,7 @@ def main():
     s.add_argument("--seconds", type=float, default=0)
     s = add("launch", c_launch, "abrir o jogo selecionado na tela inicial (o 1o é o último instalado/jogado)")
     s.add_argument("--right", type=int, default=0, help="ícones à direita do primeiro")
-    s.add_argument("--title", help="program id: abre o ícone desse título (testa um por um)")
+    s.add_argument("--title", help="program id: abre o ícone desse título")
     add("takeover", c_takeover, "abrir o hbmenu como aplicativo (segurando R no último jogo)")
     s = add("run", c_run, "abrir um NRO como aplicativo via hbmenu + nxlink")
     s.add_argument("nro")

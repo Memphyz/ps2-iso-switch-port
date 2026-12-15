@@ -322,7 +322,8 @@ static bool push_record(Install* in, u64 app_id, const NcmContentMetaKey* key) {
 static void remove_older(Install* in, const NcmContentMetaKey* key) {
     NcmContentMetaKey old;
     if (R_FAILED(ncmContentMetaDatabaseGetLatestContentMetaKey(&in->db, &old, key->id))) return;
-    if (old.version == key->version && old.type == key->type) return;
+    // The same version too: its contents not rewritten by this install would stay on the SD with no owner.
+    if (old.type != key->type) return;
     NcmContentInfo infos[32];
     s32 n = 0;
     if (R_SUCCEEDED(ncmContentMetaDatabaseListContentInfo(&in->db, &n, infos, 32, &old, 0))) {

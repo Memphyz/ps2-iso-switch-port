@@ -184,7 +184,8 @@ set(GHC_SWITCH_SOURCES
     switch/src/nx_edition.cpp
     switch/src/host/nx_loading.cpp
     switch/src/nx_backtrace.cpp
-    switch/src/nx_trace.cpp)
+    switch/src/nx_trace.cpp
+    switch/src/nx_audren_watchdog.cpp)
 
 # Upstream's shaders for deko3d (switch/cmake/dksh.cmake), as headers
 # the renderer embeds.
