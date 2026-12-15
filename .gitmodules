@@ -1,3 +1,12 @@
 [submodule "upstream/GHClassic"]
 	path = upstream/GHClassic
 	url = https://github.com/noahbaxter/GHClassic.git
+[submodule "upstream/gow-native-pc"]
+	path = upstream/gow-native-pc
+	url = https://github.com/Vnnc1/gow-native-pc.git
+[submodule "upstream/Tobiichi-Port"]
+	path = upstream/Tobiichi-Port
+	url = https://github.com/YYOzcan/Tobiichi-Port.git
+[submodule "upstream/GoW2-nativo-PS2"]
+	path = upstream/GoW2-nativo-PS2
+	url = https://github.com/cxldsakeb/GoW2-nativo-PS2.git
