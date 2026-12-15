@@ -75,7 +75,7 @@ O agente fica ~150 ms fora do ar.
 | `install arq.nsp [--nand]` | instala um NSP em fluxo: nada passa pelo SD, então um NSP acima de 4 GB serve |
 | `installfile /caminho.nsp` | instala um NSP que já está no SD |
 | `uninstall <id>` | desinstala (`nsDeleteApplicationCompletely`) |
-| `launch [--right N] [--title ID]` | abre o ícone da tela inicial (o primeiro é o último instalado ou jogado) e confirma o usuário; com `--title`, tenta os ícones em ordem e fecha na hora os que não são o título (a ordem da tela inicial não é a da lista de aplicativos). Antes de qualquer A, confere na captura de tela que o cursor está no primeiro ícone (precisa do Pillow) |
+| `launch [--right N] [--title ID]` | abre o ícone da tela inicial (o primeiro é o último instalado ou jogado) e confirma o usuário; com `--title`, calcula a posição pela lista `apps`, que no firmware 22.1.0 sai na ordem da tela inicial, e passa pela grade "Todos os softwares" do 9º título em diante (8 ícones na fileira, 6 colunas na grade). Não abre outros títulos no caminho e recusa se já houver um aberto. Antes de qualquer A, confere na captura de tela que o cursor está no primeiro ícone (precisa do Pillow) |
 | `takeover` | abre o menu de homebrew como aplicativo (segura R e confirma no primeiro ícone); só aceita títulos `0100…`, os únicos em que o Atmosphère faz o takeover |
 | `run [-s] [--seconds N] [-p /caminho] arq.nro [args]` | takeover + envio do NRO pelo protocolo do nxlink. Com `-s`, o stdout do NRO volta para o terminal |
 | `press <botões> [--ms N]`, `hold [botões]`, `stick L\|R x y`, `detach` | controle virtual. Botões: A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT RIGHT HOME CAPTURE LSTICK RSTICK; juntos com `+` |
@@ -98,7 +98,7 @@ py nxagent/nxagent.py close
 
 **Testar um NSP do porte:**
 ```sh
-py nxagent/nxagent.py install build/nsp/GHClassic-GH2.nsp   # ~4 MB/s na rede, ~5,7 no cabo (--usb)
+py nxagent/nxagent.py install build/nsp/GHClassic-GH2.nsp   # 2 a 4 MB/s na rede, ~6 no cabo (--usb)
 py nxagent/nxagent.py launch                                  # o recém-instalado é o primeiro ícone
 py nxagent/nxagent.py shot tela.jpg
 py nxagent/nxagent.py close
@@ -187,6 +187,7 @@ Achados que valem para qualquer ferramenta parecida:
   - no banco vão o cabeçalho, o extended header, os `NcmContentInfo` (com o próprio meta NCA primeiro, tipo `Meta`), os meta infos e, num patch, o extended data;
   - o registro usa a `IApplicationManagerInterface` pedida ao getter (`nsGetApplicationManagerInterface`). A sessão `nsGetServiceSession_ApplicationManagerInterface()` só existe antes do 3.0.0 e dá `0xE401`;
   - comandos sem wrapper na libnx: 16 `PushApplicationRecord`, 17 `ListApplicationRecordContentMeta`, 27 `DeleteApplicationRecord` e 404 `InvalidateApplicationControlCache`. O ticket vai pelo `es`, comando 1 `ImportTicket` (dois buffers *MapAlias In*);
+  - **corrigido no código (2026-12-14), vale a partir do próximo `update` do sysmodule:** reinstalar com o **mesmo número de versão** deixava os conteúdos antigos órfãos no SD (`remove_older`, em `install.c`, saía cedo quando a versão era igual). No God of War II foram 8 GB por reinstalação. O `hacbrewpack` não muda a versão do pacote (sempre 0), então o caso é comum. Com um sysmodule antigo, use `uninstall <id>` antes do `install` (o save do jogo em `/switch/` não é afetado). Os órfãos que já existem só saem pela limpeza do DBI;
   - teste: o `GHClassic.nsp` (52 MB) instalou em 11 s, apareceu com ícone, abriu e foi desinstalado.
 - **USB com o `usbComms`:**
   - **não use o `usbCommsRead`/`Write` síncrono com buffer qualquer.** Fora do alinhamento de página, a libnx passa por uma página intermediária, e a primeira transferência tem `0x1000` menos o desalinhamento (`0xFF0`, por exemplo). Isso não é múltiplo de 512: o pacote cheio do PC transborda, e o endpoint morre. As versões síncronas também esperam para sempre. O agente usa `usbCommsReadAsync`/`WriteAsync` sobre 64 KB alinhados à página, com prazo de 15 s;

@@ -10,6 +10,10 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 
 | Sintoma | Causa → correção | Detalhe |
 |---|---|---|
+| som distorcido ou picotado de vez em quando, nas cenas pesadas (God of War) | o jogo gera áudio em rajadas e o buffer de 100 ms esvazia (`GOW_AUDIO_STATS=1`: `missing` > 0) → buffer adaptativo (`audio_jitter.cpp`) | [GoW desempenho](../jogos/god-of-war/desempenho.md#áudio-estalos-nas-cenas-pesadas) |
+| som some por segundos no meio do jogo, sem crash | prioridade maior para uma thread que gira (`NX_THREAD_PRIO`) segura o núcleo e a saída de áudio fica sem dados; no God of War, VU1 a 0x2B no núcleo do EE | não subir a prioridade de thread que faz espera ativa; conferir se o diagnóstico do áudio aparece em toda janela | [desempenho do GoW](../jogos/god-of-war/desempenho.md) |
+| linha colorida (roxa, verde) de 1 px em volta da imagem do jogo | textura apresentada em *repeat* com filtro que lê vizinhos, e borda do quadro com lixo → `GL_CLAMP_TO_EDGE` e repetir a penúltima coluna e linha | [GoW renderer](../jogos/god-of-war/renderer.md) |
+| A/B no console fechou o jogo de outra pessoa | o `to_ship.sh` abre o título sem conferir o que está aberto → os scripts de A/B param se outro título estiver aberto | [GoW renderer](../jogos/god-of-war/renderer.md) |
 | instalador do devkitPro com `/S` sai com 0 e não instala nada | o modo silencioso não escolhe componentes → rode com a interface e marque **Switch Development** | [01](01-ambiente.md#instalar-o-devkitpro) |
 | MSYS2 do winget sem os pacotes do devkitPro | repositórios não configurados → use o instalador oficial (`C:\devkitPro\msys2`) | [01](01-ambiente.md#instalar-o-devkitpro) |
 | `CMake must be installed and launched from msys2` | CMake nativo do Windows com o `Switch.cmake` → CMake do bash do devkitPro | [01](01-ambiente.md#armadilhas-de-cmake-e-geradores) |
@@ -32,14 +36,19 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 | `[raylib-nx] X called` no log | caminho que ainda depende do raylib → implementar; `nm -u` lista o que falta | [02](02-build.md#bibliotecas-de-desktop-sem-a-biblioteca) |
 | `upstream.cmake` falha alto | o upstream mudou e uma âncora de texto sumiu → atualizar as âncoras | [02](02-build.md#ler-o-cmake-do-upstream-em-vez-de-copiar) |
 | mudar um header recompila todo o código gerado (~30 min) | todo o gerado inclui o header → teste macros num arquivo pequeno antes | [05](05-codigo-gerado.md#regras) |
+| o PC fica sem memória no meio da compilação e o sistema encerra o build (e outros programas) | o Ninja abre um compilador por núcleo, e arquivo gerado grande pede de 1 a 1,3 GB cada → limite os jobs (`ninja -j 6` com 24 GB de RAM) e confira se não sobrou `cc1plus` | [01](01-ambiente.md#memória-e-jobs-do-ninja) |
+| parei o build e ele continua rodando; depois `ninja: warning: premature end of file; recovering` e quase tudo é refeito | no Windows, encerrar o shell não encerra o `ninja` nem os `cc1plus`: dois ninjas na mesma pasta corrompem o `.ninja_deps` → encerre o `ninja.exe` e os `cc1plus.exe` pelo PID e confira que sobraram zero; para aproveitar os objetos prontos, `py switch/gow2/tools/finish_build.py <build> <alvo> --newer-than <header alterado>` | [build do GoW II](../jogos/god-of-war-2/build.md) |
 | uma função escapa do `--wrap` | o wrap só pega chamadas entre objetos → `nm` (precisa ser `U` no chamador); prefira o argumento de `main` | [10](10-modulos.md#os---wrap-do-link) |
 | `FileNotFoundError` ao gerar o código **[GH]** | `build_tools` antes de `ensure_venv` → use `switch/tools/generate.py` | [gh build](../jogos/gh-classic/build.md#gerar-o-c-do-jogo) |
 | o recompilador sumiu do GitHub | dependência externa → guarde uma cópia do commit usado | [00](00-avaliacao.md#checklist) |
+| IOP nativo: `use of undeclared label 'L…'` em `iopn_*.cpp` | dois saltos seguidos no IRX (dados no `.text`); o gerador pula para um rótulo que não existe → correção do `iopn_gen.py` no patch do GoW 2 | [god-of-war-2/build](../jogos/god-of-war-2/build.md) |
 
 ## Boot e runtime
 
 | Sintoma | Causa → correção | Detalhe |
 |---|---|---|
+| arquivo do disco não abre no romfs, mas abre no PC (`failed to open IRX`) | o romfs diferencia maiúsculas → nome em minúsculas também no romfs; para testar rápido, LayeredFS em `atmosphere/contents/<id>/romfs/` | [god-of-war/nsp](../jogos/god-of-war/nsp.md) |
+| log no SD não abre enquanto o app roda (`0x7db59`) | o app mantém o arquivo aberto → log por TCP (`GOW_LOG_HOST`) | [god-of-war/renderer](../jogos/god-of-war/renderer.md#diagnósticos-úteis) |
 | só um NRO aparece no hbmenu | um NRO por pasta → pastas separadas | [06](06-runtime.md#1-hbmenu-mostra-um-nro-por-pasta) |
 | `disc image "sdmc:/switch/x/sdmc:/switch/x/..."` (`sdmc:` em dobro) | `getcwd()` devolve `sdmc:/...` → `--wrap=getcwd` em `nx_posix.c` | [06](06-runtime.md#2-sdmc-duplicado-nos-caminhos) |
 | `could not write .../input.ini` em loop | no FAT o `rename` não sobrescreve → `--wrap=rename` | [06](06-runtime.md#3-rename-não-sobrescreve-no-fat) |
@@ -59,6 +68,11 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 | interceptar a pasta de dados não basta | a 1ª chamada vem do mesmo objeto → embrulhe `main` e passe `--data` **[GH]** | [gh nsp](../jogos/gh-classic/nsp.md#como-o-gh-acha-os-discos-e-grava-os-dados) |
 | boot de ~55 s; amostras em `yylex` **[GH]** | scripts DTA interpretados → CPU a 1785 MHz; pré-compilar é a próxima opção | [gh boot](../jogos/gh-classic/boot.md#onde-o-boot-passa-o-tempo) |
 | `vkEnumeratePhysicalDevices` devolve 0 | o NVK não expõe o GM20B → `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1` | [00](00-avaliacao.md#ecossistema-do-switch-dezembro-de-2026) |
+| o jogo para de vez, com imagem e som ligados; log com `[guest-branch:missing-target]`, alvo baixo (`0x51`) e `main thread dormant`; `guest_flip_hz=0.00` | o código do jogo chamou um método de um objeto já apagado (uso após liberar): o alvo é lixo, não uma função que faltou recompilar → desmontar a função de `source=`, achar a lista que ela percorre e tirar dela o registro morto com `--wrap` | [god-of-war/estabilidade](../jogos/god-of-war/estabilidade.md) |
+| o jogo marca 30 fps, mas a tela parece a 20 quando um efeito (água, fumaça) cobre a imagem | a GPU está cheia: conte os quadros mostrados, não os do jogo → versões enxutas do shader | [07](07-renderer.md#shader-único-que-faz-tudo) |
+| a tela anda a 1-2 Hz com o jogo a 20 ou mais, ao subir a escala | fila da GPU sem limite → limitar o atraso e mostrar o quadro mais novo já pronto | [renderer](../jogos/god-of-war/renderer.md#imagem-1x-fxaa-e-fsr-1-2026-12-14) |
+| ponto roxo isolado na borda, com FXAA | o filtro lê fora do quadro, numa textura maior que ele → prender as amostras ao quadro | [renderer](../jogos/god-of-war/renderer.md#imagem-1x-fxaa-e-fsr-1-2026-12-14) |
+| `guest_flip_hz=0.00` por minutos, com a tela a 60 Hz | o jogo está num vídeo, que não passa pela função do quadro → espere ou tire um `GOW_HOST_SHOT` antes de tratar como travamento | [god-of-war-2](../jogos/god-of-war-2/README.md) |
 
 ## Saída e crash
 
@@ -73,6 +87,12 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 
 | Sintoma | Causa → correção | Detalhe |
 |---|---|---|
+| "O software foi fechado porque ocorreu um erro" sem crash report; erpt com `2520-0000` e `GpuErrorType` | GL de várias threads ao mesmo tempo no nouveau do switch-mesa → serializar as chamadas GL | [07](07-renderer.md#armadilhas-do-egl-e-do-nouveau-god-of-war-2026-12-11) |
+| contextos "compartilhados" não veem os objetos um do outro: `glClientWaitSync` dá `GL_WAIT_FAILED`, a textura sai preta | o switch-mesa aceita o `share_context` mas não compartilha → passar o quadro pela RAM | [god-of-war/renderer](../jogos/god-of-war/renderer.md#apresentação-pela-ram) |
+| `glTexSubImage2D`/`glReadPixels` param a thread (`nvc0_miptree_transfer_map` → `nouveau_bo_fence_wait`); PBO não ajuda | o nouveau mapeia pela CPU e espera a GPU → cópia por compute shader | [god-of-war/renderer](../jogos/god-of-war/renderer.md#leitura-do-quadro-e-envio-de-texturas-sem-esperar-a-gpu) |
+| shader de GL roda muito devagar no NV120 | `%` e `/` inteiros viram rotina de divisão → máscara e deslocamento | [god-of-war/renderer](../jogos/god-of-war/renderer.md#shader-do-gs) |
+| todo `eglCreateContext` de GL desktop recusado numa thread nova | `eglBindAPI` é por thread → chamá-lo na thread | [07](07-renderer.md#armadilhas-do-egl-e-do-nouveau-god-of-war-2026-12-11) |
+| `eglChooseConfig` com 0 configs e erro 0x3000 | não há pbuffer → contexto sem superfície | [07](07-renderer.md#armadilhas-do-egl-e-do-nouveau-god-of-war-2026-12-11) |
 | imagem 100% preta, nenhum erro no `libdeko3dd` | `gl_ClipDistance` descarta tudo no deko3d (causa em aberto) → `dksh.cmake` tira o corte | [07](07-renderer.md#armadilhas) |
 | todo quadro de cabeça para baixo (não espelhado) | Y de recorte oposto ao Vulkan → negar `gl_Position.y`, ou `DkSwizzle_NegativeY` | [07](07-renderer.md#armadilhas) |
 | o `uam` rejeita `push_constant` ou descriptor sets | → `layout(std140, binding = 0) uniform`, `binding = S*8+B` | [07](07-renderer.md#shaders) |
@@ -104,6 +124,7 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 |---|---|---|
 | o jogo não reage a nenhum botão; os 8 npads parecem um só | mesmo GUID e path `NULL` no SDL3 → `--wrap=SDL_GetJoystickPath` (`nx_joystick.c`) | [04](04-console.md#controles-sdl3-no-switch) |
 | A e B (X e Y) trocados | o `SOUTH` do SDL é o B do Switch → `SDL_AddGamepadMapping` | [04](04-console.md#controles-sdl3-no-switch) |
+| ataques e gatilhos em botões trocados no God of War, com o mapeamento do SDL certo | o runtime liga por padrão um layout de Devil May Cry 5 → `TOBIICHI_DMC5_CONTROLS=0`. Confira os botões até dentro do jogo, não só o mapeamento do SDL | [GoW](../jogos/god-of-war/README.md) |
 | personagem mais lento na diagonal | stick redondo → `circle_to_square` | [04](04-console.md#controles-sdl3-no-switch) |
 | até 35 ms na thread principal lendo `GHClassic.controllers` **[GH]** | `stat` a cada 0,5 s → wrap de `ownsControllers` | [gh boot](../jogos/gh-classic/boot.md#controles) |
 
@@ -111,13 +132,25 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 
 | Sintoma | Causa → correção | Detalhe |
 |---|---|---|
+| quedas a 9–12 fps só quando a fila do GS enche (God of War II) | `malloc`/`free` do newlib num caminho quente entre duas threads: a trava global do heap fez a VU1 e o estágio do GS esperarem um pelo outro → memória reservada na partida, nunca `malloc` por pacote | [GoW II desempenho](../jogos/god-of-war-2/desempenho.md) |
+| gravação de tarefas da VU1 dá 0 dependências e uma imagem só | gravou o vídeo ou o carregamento (`GOW_VU1_TASK_DELAY` curto) → confira as imagens e o tamanho dos pacotes, grave mais tarde | [GoW II desempenho](../jogos/god-of-war-2/desempenho.md#a-vu1-pode-ser-dividida-em-dois-núcleos-2026-12-14) |
+| o perfil aponta a anotação de flags e tempo da VU1, mas tirá-la não acelera | a amostra cai na instrução que espera a memória, e essas linhas ficam ao lado das contas que realmente demoram → meça na bancada antes de mexer | [GoW II desempenho](../jogos/god-of-war-2/desempenho.md#última-rodada-na-vu1-o-enxugamento-das-regiões-não-ganha-2026-12-14) |
 | uma thread trava outra de mesma prioridade; spin lock eterno | o Horizon não fatia o tempo → `Mutex` da libnx, núcleos com máscara `0x6` | [09](09-desempenho.md#regras-do-horizon-que-mudam-tudo) |
+| `_free_r` alto no perfil | um `std::vector` que cresce do zero a cada chamada: o newlib percorre uma lista para devolver cada bloco acima de 2 KB → reaproveitar o vetor ou guardar o resultado; ache quem chama somando as amostras que passam por cada função | [GoW desempenho](../jogos/god-of-war/desempenho.md#troca-de-canais-refeita-a-cada-quadro-2026-12-13) |
+| fps cai devagar com o jogo parado na mesma cena (30 → 14 em ~25 min), thread principal cada vez mais ocupada, `nvc0_bufctx_fence` e `pushbuf_validate` crescendo no perfil | o nouveau do switch-mesa soma a mesma imagem de compute à lista de recursos a cada troca entre contextos GL e só limpa a lista quando a associação muda → alternar o acesso (`GL_WRITE_ONLY`/`GL_READ_WRITE`) no `glBindImageTexture` a cada envio | [09](09-desempenho.md#queda-lenta-com-o-tempo-lista-de-recursos-do-nouveau) |
+| numa abertura do jogo tudo roda ~1,9 vez mais lento até fechar, e na seguinte volta ao normal; o log mostra o clock máximo concedido | o sistema encerra o modo acelerado de carregamento depois do pedido de clock e devolve a CPU a 1020 MHz; o `config/sys-clk/log.txt` mostra a troca → conferir o clock a cada segundo e pedir de novo | [09](09-desempenho.md#o-clock-pedido-uma-vez-só-pode-se-perder-2026-12-14) |
+| fotos tiradas pelo próprio jogo (`GOW_PAD_CAPTURAS`) saem pretas no Switch | com a apresentação por RAM, o quadro não está onde a captura lê → fotografe a tela com `nxagent shot`; com `GOW_ASYNC_PRESENT=0` cada captura segura o jogo ~7 s no quadro escolhido | [GoW](../jogos/god-of-war/desempenho.md#conferir-um-efeito-quadro-a-quadro-pc-e-switch-2026-12-13) |
+| o fps fica preso num valor estranho (22,4) que nenhuma otimização muda; jogo em câmera lenta | o relógio do guest anda mais devagar que o real, e a trava de fps conta nele → alcançar o relógio real a cada quadro | [09](09-desempenho.md#o-relógio-do-guest) |
+| uma fase roda muito pior que as outras; `stepInterpreted` / `execUpper` / `normalizeFmacResult` no perfil **[GoW]** | microprogramas de VU1 sem código nativo (só a primeira fase foi gravada) → capturar todas as zonas no PC com `GOW_WARP` e gerar de novo | [gow desempenho](../jogos/god-of-war/desempenho.md#microprogramas-sem-código-nativo-2026-12-13-tarde) |
+| retornar cedo de um `--wrap` pula a espera ou a função | `dispatchGuestBranch` trata retorno com `ctx->pc` na entrada como função terminada → `delayCurrent(1)` | [ficha](../jogos/god-of-war/desempenho.md#o-relógio-do-jogo-atrasado-2026-12-13-tarde) |
+| muita conta em `__extendsftf2`, `__multf3`, `__subtf3` | `long double` no AArch64 são 128 bits por software → converter só no caminho raro | [10](10-modulos.md) |
 | fixar threads por núcleo piorou | → núcleo preferido com máscara permissiva | [09](09-desempenho.md#regras-do-horizon-que-mudam-tudo) |
 | E/S na thread do jogo em quase todo quadro lento | leitura do disco setor a setor → `nx_disc_cache.cpp` | [09](09-desempenho.md#cache-de-disco) |
 | `_malloc_r`/`_free_r` com 12% da thread | dlmalloc com trava global → `nx_malloc.cpp` | [09](09-desempenho.md#alocador) |
 | travadas de 50 a 90 ms a cada 10 s | `fflush` do log no SD → log em buffer gravado por uma thread | [09](09-desempenho.md#fontes-de-travadinha-encontradas-e-as-correções-genéricas) |
 | chamadas de serviço a cada quadro | `stat` de arquivo de configuração → thread observadora | [09](09-desempenho.md#fontes-de-travadinha-encontradas-e-as-correções-genéricas) |
 | picos a cada 5 s | capturas de diagnóstico → só com arquivo-gatilho | [09](09-desempenho.md#fontes-de-travadinha-encontradas-e-as-correções-genéricas) |
+| um quadro de 100 a 240 ms a cada ~15 s, com fps médio quase perfeito | uma leitura lenta do SD na thread do jogo → leitura antecipada; confirme com `GOW_NX_HITCH=1` | [09](09-desempenho.md#o-cartão-sd-que-às-vezes-demora-200-ms) |
 | o sistema de arquivos parado por 5 a 20 s | arquivo gravado em pedaços pequenos → um único `fwrite` | [09](09-desempenho.md#regras-do-horizon-que-mudam-tudo) |
 | `[diag] cpu 1020 gpu 768` depois do HOME | o sistema repõe os clocks → `nx_keep_clocks` | [09](09-desempenho.md#clocks-reaplicados) |
 | GPU volta a 307 MHz em segundos | o perfil `apm` é reaplicado → `apmSetPerformanceConfiguration(..., 0x92220008)` | [09](09-desempenho.md#clocks-reaplicados) |
@@ -135,13 +168,23 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 | todo boot refaz o que devia estar em cache (fontes, pôsteres) | `/proc/self/exe` não existe → `nx_build_id.cpp` | [09](09-desempenho.md#executável-sem-procselfexe) |
 | o profiler não acha a thread do jogo (0 amostras) | `busiest()` só é atualizado por `busyLine()` → chamá-lo uma vez por segundo | [09](09-desempenho.md#profiler-por-amostragem) |
 | as últimas ~2 s do log somem na saída | o upstream sai por `std::_Exit` → `--wrap=_Exit` grava o buffer antes | [10](10-modulos.md) |
+| todas as threads de um pipeline abaixo de 70% de uso, taxa baixa | uma etapa limita e as outras esperam fila → agrupar as esperas por chamador e atacar a etapa que nunca espera | [09](09-desempenho.md#pipeline-de-threads-com-filas-god-of-war-2026-12-12) |
+| fila mais funda e a tela mais lenta, ou o latch do quadro em centenas de ms | chamada síncrona espera a fila toda → pôr a chamada na fila, com callback | [09](09-desempenho.md#pipeline-de-threads-com-filas-god-of-war-2026-12-12) |
+| o mesmo ajuste dá taxas muito diferentes em duas partidas | a cena varia → médias de rodadas alternadas | [09](09-desempenho.md#pipeline-de-threads-com-filas-god-of-war-2026-12-12) |
+| núcleo do host a 100% com raylib | `WaitTime` é spin no Switch → sem limitador, vsync ritma | [09](09-desempenho.md#pipeline-de-threads-com-filas-god-of-war-2026-12-12) |
+| `NX_THREAD_CORES` põe a thread errada no núcleo | thread do porte criada por `pthread` mudou a ordem → `side_thread.h` (libnx direto) | [09](09-desempenho.md#pipeline-de-threads-com-filas-god-of-war-2026-12-12) |
 | o jogo de teste fecha sozinho aos ~15 s | watchdog do cenário (8 s sem consulta à UI) → `GHC_BENCH` | [09](09-desempenho.md#banco-de-testes-com-cenário) |
 
 ## NSP e instalação
 
 | Sintoma | Causa → correção | Detalhe |
 |---|---|---|
+| reinstalar o NSP ocupa mais 8 GB a cada vez | o `hacbrewpack` gera sempre a versão 0, e o instalador do nxagent antigo não apagava a versão igual → `uninstall` antes, ou sysmodule com o `install.c` corrigido; os órfãos que já existem saem pela limpeza do DBI | [12-agente](12-agente.md) |
+| `make_nsp.sh` para em `cygpath: can't convert empty path` | rodou pelo bash do devkitPro, sem `USERPROFILE` → rode pelo Git Bash | [GoW II build](../jogos/god-of-war-2/build.md#build-de-entrega-com-pgo) |
+| `cp: ... are the same file` ao gerar o NSP; instala e roda o build antigo | pasta do Windows sem distinção de maiúsculas e `fsutil` recusado (sai com 0) → `queryCaseSensitiveInfo` e montar em `%LOCALAPPDATA%`; conferir a data do NSP | [god-of-war/nsp](../jogos/god-of-war/nsp.md#maiúsculas-no-romfs) |
 | erro **2009-0082** ao abrir, sem log | `system_resource_size` fora do múltiplo de 2 MB → 0x2000000 | [08](08-nsp.md#npdm-o-que-um-aplicativo-precisa) |
+| erro **2009-0011** ("Não foi possível iniciar o software") só nos NSPs nossos, depois de pôr um kip de overclock | o kip troca o loader, e o patch de assinatura não casa com ele → `sign_hoc_kip.py` | [09](09-desempenho.md#overclock-seguro-no-mariko-horizon-oc-2026-12-13) |
+| 2168-0002 (Data Abort, endereço 0) numa instrução `mrs xN, cntvct_el0` | `__rdtsc` da sse2neon lê o contador virtual, que o Horizon não libera para processos | ler `cntpct_el0` (como o `armGetSystemTick` da libnx). No God of War só os diagnósticos usam `__rdtsc` (`GOW_GS_COST`, `GOW_VU1_COST`): não ligar no console até os headers de `switch/gow/compat` serem corrigidos |
 | NPDM com ID zero | `title_id*` é ignorado → `program_id`, `program_id_range_min/_max` | [08](08-nsp.md#npdm-o-que-um-aplicativo-precisa) |
 | o DBI mostra "fake signature" | o hacBrewPack assina com chave própria → esperado | [08](08-nsp.md#chaves-e-assinatura) |
 | o DBI recusa ou o título não abre | sigpatches ausentes ou velhos → atualizar | [08](08-nsp.md#chaves-e-assinatura) |
@@ -152,6 +195,8 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 | ícone padrão da libnx | sem `tools/art/` → `sh switch/tools/get_icons.sh` | [08](08-nsp.md#ícones) |
 | um launcher que encadeia NROs não abre nada no NSP | sem hbloader, `envHasNextLoad()` é falso → um título por jogo | [08](08-nsp.md#dois-formatos-para-quem-clona) |
 | `install` do agente: `0xe401`, SHA-256, NCZ | veja a tabela do agente | [12](12-agente.md#problemas-e-sintomas) |
+| o jogo abre e joga, mas não salva; ou a pasta de saves fica vazia depois do "salvo" | o caminho do save deriva da pasta do executável ou do ELF, que no NSP é o romfs (só leitura) → apontar para o SD; **salvar, fechar, abrir e carregar faz parte da aceitação de todo porte** | [God of War](../jogos/god-of-war/nsp.md#onde-o-jogo-lê-e-grava) |
+| "Launcher backup failed" depois de salvar | cópia de segurança do lançador do PC, que não existe no Switch → `save-backup-notice.patch` | [God of War](../jogos/god-of-war/nsp.md#onde-o-jogo-lê-e-grava) |
 
 ## Console e testes
 
@@ -160,6 +205,8 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 | homebrew com ~442 MB de memória | abriu pelo Álbum → title takeover (segurar R num jogo), ou `run` do agente | [04](04-console.md#rodar-um-nro) |
 | `curl -C -` diz que enviou, mas nada muda | o arquivo remoto é maior → enviar sem `-C -` | [04](04-console.md#transferir-arquivos-ftp-do-dbi) |
 | a porta 1234 não manda banner | é a instalação pela rede do DBI, não FTP | [04](04-console.md#transferir-arquivos-ftp-do-dbi) |
+| o jogo pula para um endereço sem sentido depois de carregar uma fase grande | memória do runtime (pilhas de interrupção, pools) dentro da memória do jogo → compare o fim do heap do jogo com a linha `[stack]` do log | [GoW 2](../jogos/god-of-war-2/README.md#pilhas-de-interrupção-dentro-da-memória-do-jogo) |
+| um patch do Switch fecha no PC com `0xC0000094` | divisão por zero: o ARM devolve 0 sem avisar, o x86 para. Rode os patches do Switch também no PC para achar essas | [GoW 2](../jogos/god-of-war-2/build.md#divisão-por-zero-que-só-o-pc-mostra) |
 | `nxlink.exe` trava | o sphaira não responde à descoberta UDP → `run` do agente | [12](12-agente.md#problemas-e-sintomas) |
 | `/switch/...` vira `C:/Program Files/Git/switch/...` | Git Bash → `MSYS_NO_PATHCONV=1` | [12](12-agente.md#antes-de-usar) |
 | o agente recusa o login, não responde ou o console congelou | veja a tabela do agente | [12](12-agente.md#problemas-e-sintomas) |

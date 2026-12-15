@@ -16,18 +16,18 @@ Hoje tudo convive em `switch/`. Ao começar o segundo jogo, o plano é mover os 
 | Arquivo | Classificação | O que faz | O que adaptar |
 |---|---|---|---|
 | `src/nx_startup.cpp` | genérico | `userAppInit`/`userAppExit`: romfs, edição, pasta de dados, `TMPDIR`, clocks no máximo (reaplicados por `nx_keep_clocks`), `settings.ini` inicial do Switch (30 fps), nxlink | o nome da pasta de dados (`/switch/ghclassic`) e os padrões do jogo |
-| `src/nx_threads.cpp/.h` | genérico | `--wrap=pthread_create`: pilha mínima de 4 MB, núcleo e máscara por thread, uso de núcleo por segundo | nada |
+| `src/nx_threads.cpp/.h` | genérico | `--wrap=pthread_create`: pilha mínima de 4 MB, núcleo e máscara por thread (`NX_THREAD_CORES`), prioridade por thread (`NX_THREAD_PRIO=<n>:<prio hex>,...`, menor roda antes, padrão 0x2C), uso de núcleo por segundo | nada |
 | `src/nx_posix.c` | genérico | `getcwd` sem `sdmc:`, `rename` que sobrescreve no FAT, `sysconf`, `pthread_detach` | nada |
 | `src/nx_paths.cpp` | genérico | `std::filesystem::absolute` que mantém `romfs:/` e `sdmc:/` | nada |
 | `src/nx_backtrace.cpp` | genérico | pilha legível num crash, handler de `std::terminate` | o nome do ELF no texto |
 | `src/nx_log.cpp` | genérico | `stderr` com buffer de 256 KB, gravado por uma thread a cada 2 s **fora da trava do `stderr`**; `--wrap=_Exit` grava o resto antes de sair | nada |
 | `src/nx_build_id.cpp` | genérico | `read_symlink("/proc/self/exe")` devolve `cache/build-id` com um hash do código, para caches com chave no executável | o nome do arquivo, se o jogo guarda o cache em outro lugar |
 | `bench/` (`song.dta`, `bench.py`, `settings.ini`) | do jogo (o método é genérico) | música em autoplay por substituição de exefs, com `-DGHC_BENCH=ON` | o cenário e o título |
-| `src/nx_malloc.cpp` | genérico | alocador por classes de tamanho na frente do newlib ([09-desempenho.md](09-desempenho.md)) | o tamanho da arena, pelo uso |
+| `src/nx_malloc.cpp` | genérico | alocador por classes de tamanho na frente do newlib ([09-desempenho.md](09-desempenho.md)); usado pelo GH e pelo God of War | o tamanho da arena, pelo uso |
 | `src/nx_disc_cache.cpp/.h` | genérico | cache de leitura de `.iso` e `.bin`, com leitura antecipada | as extensões, se o jogo usa outro formato |
 | `src/nx_diag.cpp/.h` | genérico | `[diag]`: E/S e travas por tipo de thread, clocks, temperatura | quais threads são "jogo" e "principal" |
 | `src/nx_profile.cpp` | genérico | profiler por amostragem, `[hitch] game` | qual thread é a do jogo |
-| `src/nx_trace.cpp/.h` | por SDL + por recompilador | prioridade da thread de áudio, watchdog do `audren`; contagem de exceções (troca de thread do PS2Recomp) | a parte de exceções só serve ao PS2Recomp |
+| `src/nx_trace.cpp/.h` | por SDL + por recompilador | prioridade da thread de áudio; contagem de exceções (troca de thread do PS2Recomp) | a parte de exceções só serve ao PS2Recomp |
 | `src/nx_joystick.c` | por SDL + do jogo | path único por npad, troca A/B e X/Y; `ownsControllers` | a troca de botões é decisão do jogo; `ownsControllers` é só do GH |
 | `src/raylib_nx.cpp`, `src/raylib_codecs.c` | por recompilador | stubs do raylib que o runtime do PS2Recomp chama, decodificadores | nada, para o PS2Recomp |
 | `shadow/ps2_runtime_macros.h` | por recompilador | macros de registrador do PS2Recomp sem a falha do GCC + sse2neon; leitura e escrita na RAM do guest com uma comparação só | nada, para o PS2Recomp |
@@ -59,6 +59,54 @@ Hoje tudo convive em `switch/`. Ao começar o segundo jogo, o plano é mover os 
 | `switch/tools/generate.py` | do jogo | chama os scripts do upstream |
 | `switch/tools/check_doc_links.py` | genérico | nada; confere e resolve os links e âncoras dos docs |
 | `switch/probe/main.cpp` | por recompilador | nada, para o PS2Recomp |
+| `switch/probe/gl/` | genérico | nada; projeto à parte, relata o GL de desktop do switch-mesa ([07](07-renderer.md#o-que-o-opengl-do-switch-mesa-oferece)) |
+| `switch/gow/CMakeLists.txt` | do jogo (God of War) | lê as fontes dos CMake do runtime com os patches; aplica os de `switch/gow/patches` (só os que ainda não estão aplicados); `GOW_RUNTIME_DIR`, `GOW_VU1N_DIR` |
+| `switch/gow/compat/*mmintrin.h` | por recompilador | nada: intrínsecas x86 incluídas direto, sobre sse2neon, e `__rdtsc` |
+| `switch/gow/compat/GLFW/glfw3.h`, `switch/gow/src/glfw_egl.cpp` | genérico | nada: contextos GL compartilhados (GLFW) sobre EGL, para qualquer upstream que cria contextos com GLFW |
+| `switch/gow/compat/dlfcn.h` | genérico | nada: `dlopen` que sempre falha |
+| `switch/gow/compat/prelude.h`, `switch/gow/src/nx_compat.c` | genérico | `timegm` para o newlib |
+| `switch/gow/src/raylib_nx.cpp` | do jogo | as funções de raylib que o runtime do GoW chama; por ora, imagens com stb_image |
+| `switch/gow/src/gow_nx_startup.cpp`, `gow_nx_paths.cpp` | do jogo | início no Switch: `env.txt`, log por TCP, romfs, argumentos, padrões do renderer, clocks; cartões de memória no SD |
+| `switch/gow/src/gl_lock.cpp`, `gl_lock_thunks.S` | genérico | trava única sobre toda função GL e EGL, para upstreams com GL em várias threads no nouveau do switch-mesa (erro 2520) |
+| `switch/gow/src/gs_upload.cpp`, `gs_readback.cpp` | do jogo (o método é genérico) | envio de texturas e leitura do quadro por compute shader, sem a espera do driver |
+| `switch/gow/src/present_on_flip.cpp` | do jogo | uma thread pede o quadro ao GS quando o jogo troca de quadro; o host não espera a fila do GS e só redesenha a tela quando há quadro novo pronto |
+| `switch/gow/src/gs_shader_variants.cpp` | do jogo (o método é genérico) | compila no boot versões do shader do GS com os casos comuns como constantes |
+| `switch/gow/src/fsr1_scaler.cpp` | genérico para quem apresenta com a raylib | EASU do FSR 1 no lugar do ampliador, por `--wrap=LoadShaderFromMemory`; amostras presas ao quadro |
+| `switch/gow/patches/async-ram-present.patch` | do jogo | no runtime: apresentação pela RAM posta na fila do GS (`PresentAsync`, `Op::CallOnce`) em vez de esperar a fila esvaziar; avisa `gow_switch_present_ready`. Aplicado pelo `switch/gow/CMakeLists.txt` no configure |
+| `switch/gow/patches/inline-hot-helpers.patch` | por recompilador (PS2Recomp com GCC) | no runtime: `always_inline` no checkpoint do EE (`advanceQuiet`, `eeCheckpointDue`, `eeCheckpointQuiet`) e em `Ps2ScratchpadFastPtr`, que o GCC deixava fora de linha nos lotes de unidade ([09](09-desempenho.md#inline-que-o-gcc-recusa-god-of-war-2026-12-12)) |
+| `switch/gow/patches/vu1n-gcc-musttail.patch` | por recompilador (PS2Recomp com GCC 15+) | `VU1N_MUSTTAIL` vira `[[gnu::musttail]]` e a profundidade do encadeamento da VU1 nativa sobe de 64 para 4096, como no clang |
+| `switch/gow/patches/vu1n-inline-chain.patch` | por recompilador | `VU1NativeAccess::chain` inline no header: a passagem comum entre blocos nativos (tempo ocioso, sem flags de entrada, tail, escalar, checagem de lanes nem commit) feita no código do bloco; o resto em `chainFull` (o antigo `chain`). `GOW_VU1N_INLINE_CHAIN=0` desliga |
+| `switch/gow/patches/vu1n-regions.patch` | por recompilador | suporte às regiões da VU1 (blocos ligados numa função só): registro, validação e invalidação quando o microcódigo troca, flags e histórico adiados até a saída, atalho de tempo para quem lê Q/P; `GOW_VU1N_REGIONS=0` desliga |
+| `switch/gow/patches/gs-mesh-path.patch` | por recompilador | caminho direto de malhas no GS: laços de triângulos dos pacotes GIF viram vértices compactos com índices ([resultado](../jogos/god-of-war/desempenho.md#caminho-de-malhas-do-gs-2026-12-13)); `GOW_GS_MESH=0` desliga, `GOW_GS_MESH_CHECK=1` compara com o antigo |
+| `switch/gow/patches/gs-batch-stats.patch` | por recompilador | contadores de lotes e custo do GS (`GOW_GS_BATCH_STATS=1`), com `cntpct_el0` |
+| `switch/gow/patches/vu1-exact-flags-lazy.patch` | por recompilador | flags exatas do FMAC sem conversões de 128 bits desnecessárias |
+| `switch/gow/patches/gif-arbiter-fast-path.patch` | por recompilador | um XGKICK sem pacotes na fila toma uma trava em vez de quatro |
+| `switch/gow/patches/gs-shuffle-cache.patch` | por recompilador | guarda os vértices dos sprites de troca de canais, que o backend refazia a cada quadro ([medida](../jogos/god-of-war/desempenho.md#troca-de-canais-refeita-a-cada-quadro-2026-12-13)) |
+| `switch/gow/patches/menu-chord-off.patch` | do jogo | − e + juntos não abrem o painel de ajustes e trapaças do projeto do PC; `GOW_NX_MENU=1` religa |
+| `switch/gow/patches/save-backup-notice.patch` | do jogo | pula a cópia de segurança do lançador do PC depois de cada save, e o aviso de falha dela |
+| `switch/gow/patches/gs-ring-cache.patch` | por recompilador | anel do estágio GS de 1 MB (era 8 MB, maior que o L2) e campos de cada thread em linhas de cache separadas |
+| `switch/gow/compat/nx_rdtsc.h` | genérico | `__rdtsc` em `cntpct_el0` (o `_rdtsc` do sse2neon lê `cntvct_el0`, que o Horizon não permite) |
+| `switch/gow/tools/vu1_regions.py` | por recompilador | gera as regiões a partir do microcódigo capturado, usando o `vu1n_gen.py` do upstream; saída em `GOW_VU1N_REGION_DIR`. Com `--blocks`, gera também os blocos nativos (`GOW_VU1N_DIR`) com as mesmas operações embutidas ([resultado](../jogos/god-of-war/desempenho.md#resultado-das-regiões-2026-12-13)) |
+| `switch/gow/src/gow_pgo.cpp` | genérico | só no build `GOW_PGO=generate`: grava os contadores do PGO após `GOW_PGO_DUMP_SECS` e troca o `\` do nome do `.gcda` por `/` (wrap de `fopen`) |
+| `switch/gow/src/side_thread.h` | genérico | threads auxiliares do porte pela libnx, fora da numeração de `NX_THREAD_CORES` |
+| `switch/gow/src/audio_jitter.cpp` | do jogo (o método vale para qualquer runtime que gera áudio no relógio do guest) | buffer adaptativo entre o SPU2 emulado e o dispositivo: taxa que segue o nível, sem estalos quando o jogo gera som em rajadas |
+| `switch/gow/src/gl_state_cache.cpp` | genérico (qualquer renderer GL que reaplica estado por lote) | escolhe a versão enxuta do shader em cada desenho (`gs_shader_variants.cpp`); cache de estado GL no estilo do `GLState` do PCSX2, entre o `glfwGetProcAddress` dos contextos do GS e o lock: pula uniform, programa, blend, profundidade, máscara de cor, framebuffer e `glTexParameteri` que não mudam; `glGetError` devolve 0. Por thread, zerado ao trocar de contexto. `GOW_GL_STATE_CACHE=0` desliga, `GOW_GL_GETERROR=1` mantém o `glGetError` real |
+| `switch/src/nx_audren_watchdog.cpp` | genérico (SDL) | religa a voz quando o áudio do SDL fica preso no `audrenWaitFrame` e o som pararia de vez; usado pelo GH e pelo God of War |
+| `switch/gow/src/frame_cap.cpp` | do jogo (o método vale para jogos de passo variável) | trava os quadros do jogo em 30 (`GOW_FRAME_CAP`, 0 desliga): `--wrap` da espera de quadro gerada (`sub_0017A1D0`), que atrasa a thread do EE no relógio do guest (`EeScheduler::delayCurrent`) na entrada. Antes, alcança o relógio real (`catchUpToHost`; `GOW_CLOCK_CATCHUP=0` desliga), sem o que a trava segura o jogo abaixo de 30 ([por quê](../jogos/god-of-war/desempenho.md#o-relógio-do-jogo-atrasado-2026-12-13-tarde)); o quadro pronto sai sem esperar o VBlank (`GOW_FRAME_VBLANK=1` volta) |
+| `switch/gow/src/stale_listener_guard.cpp` | do jogo (o método vale para qualquer travamento dentro do código do jogo) | `--wrap` de duas funções geradas (`sub_0017ECE0`, `sub_0017ED88`): antes de o descarregamento de uma fase avisar os objetos registrados, tira da lista os que já foram apagados e diz no log quem eram (`[stale-listener]`). `GOW_STALE_LISTENER_TEST=1` estraga um registro de propósito ([caso](../jogos/god-of-war/estabilidade.md)) |
+| `switch/gow/src/pool_reserve.cpp` | do jogo (o método vale para reservas fixas que o jogo não confere) | `--wrap` do alocador de blocos (`sub_0013DA10`): reserva vazia ganha lotes de 16 blocos de 128 KB livres abaixo do ELF, em vez de o jogo receber zero. `GOW_POOL_RESERVE=0` desliga, `GOW_POOL_DIAG=1` mede ([caso](../jogos/god-of-war/estabilidade.md)) |
+| `switch/gow/src/gow_nx_busy.cpp` | genérico | `GOW_NX_BUSY=1`: a cada 5 s, o tempo real de CPU de cada thread (`nx_threads::busyLine`), sem contar espera por núcleo |
+| `switch/gow/src/mpeg_delogo.cpp` | do jogo (o método é genérico para vídeos MPEG-2 com libmpeg2) | apaga o logo queimado nos vídeos da ISO legendada |
+| `switch/gow/src/gow_nx_profile.cpp` | genérico | perfil por amostragem de todas as threads (`GOW_NX_PROFILE=1`) e armadilha para quadros atrasados (`GOW_NX_HITCH=1`) |
+| `switch/gow/src/gow_nx_io.cpp` | genérico (dados no romfs) | leitura antecipada do romfs numa thread própria, e tempo de cada leitura ([09](09-desempenho.md#o-cartão-sd-que-às-vezes-demora-200-ms)) |
+| `switch/gow/tools/` | do jogo | `make_nsp.sh`, `redeploy.sh`, `try_env.sh`, `to_ship.sh`, `ab_ship.sh` (A/B de configurações), `ab_build.sh` (A/B de executáveis: o do NSP contra uma substituição de exefs), `pgo_train.sh`, `log_listen.py`, `profile_report.py` |
+| `switch/gow2/` | do jogo (God of War II) | cópia de `switch/gow` sem os arquivos com endereços do 1; `src/frame_cap.cpp` tem os do 2 |
+| `switch/gow2/games/gow2/pc-patches/` | do jogo | `zzzz-gow2-runtime` (consertos do boot), `-stacks` (pilhas de interrupção fora da memória do jogo; **vale conferir em todo jogo do PS2Recomp**), `-warp` (salto de fase para testes) |
+| `switch/gow2/patches/gs-texture-park-live-scale.patch`, `src/dynamic_scale.cpp` | do jogo (o método é genérico para backends GL do PS2Recomp) | texturas guardadas pelo hash do conteúdo quando o endereço é reusado; troca da escala interna com o jogo rodando, escolhida pelo fps e pelo atraso da GPU |
+| `switch/gow2/patches/gs-stage-spill.patch` | do jogo | fila do GS cheia: segundo anel de 8 MB reservado na partida; **nunca `malloc` nesse caminho** (a trava do newlib derrubou o jogo para 9–12 fps) |
+| `switch/gow2/tools/vu1_bench/` | genérico para o VU1 do PS2Recomp | bancada no PC: tempo e digest por tarefa gravada, para provar ganho e igualdade antes de um build |
+| `switch/gow2/tools/vu1_split/` | genérico para o VU1 do PS2Recomp | teste de dependência entre tarefas seguidas do VU1 (o que uma deixa para a outra), antes de dividir o VU1 em núcleos |
+| `switch/gow2/tools/gow2_toc.py`, `gow2_hero_fix.py` | do jogo | corrigem o disco extraído da "Infernal edition": vídeos widescreen repetidos e textura da cabeça do Kratos |
 
 ## Os `--wrap` do link
 

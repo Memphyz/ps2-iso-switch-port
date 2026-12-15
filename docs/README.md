@@ -13,6 +13,7 @@ Este repositório é uma base para levar projetos de recompilação estática ao
 |---|---|
 | deu um erro, um código (`2168-0001`, `0xE401`...) ou um comportamento estranho | [guia/problemas.md](guia/problemas.md): índice por sintoma, com causa, correção e link |
 | quer fazer uma tarefa (compilar, montar NSP, testar no console, perfilar) | [guia/receitas.md](guia/receitas.md): comandos prontos |
+| vai atacar um problema grande (desempenho, renderer, VU1) | [guia/13-referencias.md](guia/13-referencias.md): quem já resolveu algo parecido |
 | precisa mexer no console (instalar, rodar, ver a tela, ler log) | [guia/12-agente.md](guia/12-agente.md): o `nxagent` |
 | quer saber se algo já existe em `switch/` | [guia/10-modulos.md](guia/10-modulos.md) |
 | nada disso | `grep -rn "<mensagem, código ou função>" docs/` |
@@ -36,6 +37,7 @@ Regra: **o que vale para mais de um jogo vai para o guia; o que só vale para um
 | [10-modulos.md](guia/10-modulos.md) | Catálogo do que está em `switch/`: genérico, por recompilador, por SDL ou do jogo |
 | [11-automacao.md](guia/11-automacao.md) | Base de estudo para uma ferramenta de porte automatizada: etapas, manifesto, o que medir |
 | [12-agente.md](guia/12-agente.md) | `nxagent`: controlar o console pelo PC (rede ou cabo): instalar, rodar, tela, botões, arquivos |
+| [13-referencias.md](guia/13-referencias.md) | Trabalhos parecidos (recomp, PS2 em ARM, jogos no Switch) e o que aproveitar de cada um |
 | [problemas.md](guia/problemas.md) | Índice de todos os problemas conhecidos, por sintoma |
 | [receitas.md](guia/receitas.md) | Comandos prontos para cada tarefa |
 

@@ -5,8 +5,29 @@ Um upstream de desktop desenha com Vulkan, D3D ou GL. O Switch não tem Vulkan p
 | Opção | Prós | Contras |
 |---|---|---|
 | **deko3d** (devkitPro) | API fina, no espírito do Vulkan, feita para o GPU do Switch (Maxwell GM20B); custo de CPU mínimo; shaders GLSL compilados offline pelo `uam` | é preciso reescrever o lado GPU do renderer |
-| OpenGL via Mesa (nouveau, `switch-mesa`) | mais fácil para quem vem de GL | driver pesado em CPU, que já é o gargalo; tradução Vulkan→GL dá o mesmo trabalho |
+| OpenGL via Mesa (nouveau, `switch-mesa`) | mais fácil para quem vem de GL; GL 4.3 core com compute, SSBO e várias extensões de 4.4/4.5 (veja abaixo) | driver pesado em CPU, que já é o gargalo; sem cache de programas; tradução Vulkan→GL dá o mesmo trabalho |
 | Camada "Vulkan sobre deko3d" | o renderer do upstream sem mudança | Vulkan é enorme; não vale para um renderer só |
+
+## O que o OpenGL do switch-mesa oferece
+
+Medido no console (Mariko, HOS 22.1.0) com a sonda `switch/probe/gl/` em 2026-12-11. Ela serve para qualquer upstream que desenha em GL de desktop: rode-a antes de decidir entre manter o GL e reescrever em deko3d.
+
+- **Versão:** contexto core até **4.3**. Pedir 4.4, 4.5 ou 4.6 é recusado com `EGL_BAD_MATCH` (0x3009). `GL_VERSION` = `4.3 (Core Profile) Mesa 20.1.0-rc3`, renderer `NV120`, GLSL 4.30, 215 extensões.
+- **Funções de 4.4 e 4.5 existem como extensões:** `GL_ARB_buffer_storage` (mapeamento persistente e coerente funciona), `GL_ARB_texture_barrier`, `GL_ARB_clear_buffer_object`, `GL_KHR_parallel_shader_compile`. O glad do devkitPro só gera até 4.3 core e sem extensões, então esses ponteiros vêm de `eglGetProcAddress`.
+- **Compute e SSBO funcionam:** um compute shader `#version 430 core` compila e liga em ~31 ms. Um despacho de 1 M invocações mais a leitura de volta de 4 MB leva ~16 ms, com o resultado certo. SSBO de até 128 MB, 16 por compute shader, 96 KB de memória compartilhada.
+- **Sem cache de programas:** `GL_NUM_PROGRAM_BINARY_FORMATS` = 0. `glGetProgramBinary` existe, mas não há formato: todo shader compila de novo a cada execução. Com muitos shaders, compile no boot (na tela de carregamento) ou em paralelo.
+
+Conclusão: um renderer escrito para GL 4.3 core com essas extensões roda no switch-mesa sem reescrita. Resta o custo de CPU do driver, que só se mede com o jogo.
+
+### Armadilhas do EGL e do nouveau (God of War, 2026-12-11)
+
+- **`eglBindAPI` vale por thread.** Uma thread nova começa em OpenGL ES, e um contexto de GL desktop criado nela é recusado em todas as versões. Chame `eglBindAPI(EGL_OPENGL_API)` na própria thread antes de `eglCreateContext` e de `eglMakeCurrent`.
+- **Não há pbuffer.** Pedir `EGL_PBUFFER_BIT` no `eglChooseConfig` devolve 0 configs e `EGL_SUCCESS` (0x3000). Contextos de trabalho ficam sem superfície (`EGL_KHR_surfaceless_context` existe) e desenham em FBOs.
+- **Contextos em várias threads derrubam a GPU.** No Mesa 20.1, os contextos de uma tela compartilham o pushbuffer sem trava. Com duas threads enviando comandos, o sistema fecha o app com 2520-0000, sem crash report. Serialize as chamadas GL entre threads: o God of War faz isso com trampolins sobre cada função GL (`switch/gow/src/gl_lock.cpp`), e a ficha dele conta o custo ([renderer.md](../jogos/god-of-war/renderer.md)).
+- **Contextos "compartilhados" não compartilham.** O `eglCreateContext` aceita o contexto a compartilhar, mas texturas e fences de um não valem no outro (fence: `GL_WAIT_FAILED`; textura: preta). Um renderer que entrega o quadro por textura compartilhada precisa passá-lo pela RAM ou desenhar tudo num contexto só.
+- **Transferências de textura param a CPU.** `glTexSubImage2D` e `glReadPixels` mapeiam a textura pela CPU e esperam a GPU, mesmo com PBO (não há cópia por blit nesse nouveau). Um compute shader que lê de um buffer mapeado e grava com `imageStore` (ou o inverso, para ler) não espera nada.
+- **Divisão inteira em shader é cara.** O NV120 não divide inteiros em hardware: cada `%` ou `/` inteiro é uma rotina. Com potências de dois, troque por máscara e deslocamento.
+- **Nem todo shader pensado para PC roda bem.** O ubershader do GS do God of War roda ordens de grandeza mais devagar que o esperado no NV120. Meça cedo com o jogo, descartando os desenhos, para separar o custo da GPU do resto.
 
 Escolha recomendada: **deko3d**, quando o renderer do upstream separa o lado CPU (o que cada draw recebe, dados do quadro, alvos de render, despejo de cache) do lado GPU (pipelines, render passes, descritores). O lado CPU é copiado quase linha a linha; só o lado GPU é reescrito. Assim, uma atualização do submódulo fica fácil de comparar.
 
@@ -79,6 +100,14 @@ uam -s vert -o /tmp/mesh_vert.dksh /tmp/mesh.vert
 - **Depure com `libdeko3dd`.** A versão checada do deko3d valida cada chamada e reporta pelo `cbDebug` do device. Ligue com `-DGHC_DEKO3D_DEBUG=ON` (padrão OFF: ela é lenta).
 - **Bloco de código.** Shaders precisam de um `DkMemBlock` com `DkMemBlockFlags_Code`. Não podem ficar no heap de dados.
 - **`DkVtxAttribState` tem campos de bits anônimos.** Na inicialização agregada a ordem é `bufferId, isFixed, offset, size, type, isBgra`.
+
+## Shader único que faz tudo
+
+Recompiladores e emuladores costumam desenhar tudo com um programa só, cheio de `if` sobre uniforms. No PC não se nota; no NV120 isso decide o fps nas cenas com muitas camadas transparentes (água, fumaça, fogo).
+
+- **Sintoma:** a CPU tem folga, o jogo segue no ritmo, e a tela mostra menos quadros só quando um efeito cobre a imagem.
+- **Correção:** compilar o mesmo texto com os casos comuns como constantes, no boot, e escolher a versão em cada desenho. Dá para fazer por fora, interceptando `glUniform*`, `glUseProgram` e `glDraw*`, sem mudar o upstream. No God of War, a luta das hidras foi de 20-24 para ~30 quadros mostrados ([renderer.md](../jogos/god-of-war/renderer.md#versões-enxutas-do-shader-do-gs-2026-12-14)).
+- A versão sem teste de alfa também fica sem `discard`, e a GPU volta a descartar cedo os pixels escondidos.
 
 ## Pós-processamento e escala
 

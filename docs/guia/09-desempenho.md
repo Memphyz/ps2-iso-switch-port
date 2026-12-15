@@ -30,6 +30,15 @@ O que se aprendeu fazendo um recomp rodar liso no Switch. As regras e ferramenta
 | Alvo de renderização refeito com `dkQueueWaitIdle` ao mudar de tamanho | 4 a 5 quadros seguidos de 50 ms (`record 19 ms`) ~10 s depois de a música começar; no perfil, `targetImage` → `Queue::waitIdle` | a imagem antiga vai para uma fila e é destruída `kRetireAfter` quadros depois, em `retire()` | `nx_scene_renderer.cpp` |
 | Cache do upstream sem chave: `read_symlink("/proc/self/exe")` falha no Switch | o boot refaz fontes e pôsteres sempre (75–82% do boot em `vector_fonts::inside`) | `/proc/self/exe` passa a ser `cache/build-id`, com um hash do código, regravado só quando muda | `nx_build_id.cpp` |
 
+### O cartão SD que às vezes demora 200 ms
+
+Uma leitura do SD leva poucos milissegundos, mas de vez em quando a mesma leitura de 32 KB leva de 100 a 200 ms. Se ela acontece na thread do jogo, todas as outras esperam. No God of War, que toca música e ambiente direto do disco, era um quadro atrasado a cada ~15 s, e o fps médio quase não mostrava.
+
+- **Correção (`switch/gow/src/gow_nx_io.cpp`):** `--wrap` de `fsStorageRead`, por onde passa tudo o que sai do romfs. Uma leitura que continua outra faz uma thread própria carregar os 3 blocos seguintes, de 256 KB. São 128 blocos fixos (32 MB), num LRU. A primeira leitura de um trecho também guarda o bloco dela, porque sons se repetem. `GOW_IO_READAHEAD=0` desliga.
+- Serve para qualquer jogo com os dados no romfs, qualquer que seja a API de arquivo do upstream (`fread`, `ifstream`, `read`). O `nx_disc_cache.cpp` faz o mesmo por descritor, para imagens `.iso`.
+
+**Armadilha para quadros atrasados (`GOW_NX_HITCH=1`, com `GOW_PERF_DIAG=1`):** só olha a contagem de quadros do jogo. Quando um passa de 45 ms, amostra todas as threads a cada 3 ms até ele sair, e escreve onde estavam e o que foi lido do disco nesse quadro. Um único teste mostrou a causa, coisa que o perfil de 20 s dilui. Os endereços saem com `addr2line`, como no profiler.
+
 ### Executável sem `/proc/self/exe`
 
 Um cache "faz uma vez e guarda" costuma usar o tamanho e a data do próprio executável como chave, achado por `/proc/self/exe`. No Switch não há `/proc`: a chave sai vazia e o cache nunca vale. No GH Classic (`made_cache.cpp`) isso refazia as fontes vetoriais e os pôsteres a cada boot. `nx_build_id.cpp` embrulha `std::filesystem::read_symlink` (`-Wl,--wrap=_ZNSt10filesystem12read_symlinkERKNS_7__cxx114pathERSt10error_code`): para `/proc/self/exe` devolve `cache/build-id` na pasta de dados, um arquivo com um hash FNV-1a dos segmentos de código e de dados só-leitura (tamanhos e uma palavra a cada 4 KB, via `svcQueryMemory`). Ele só é regravado quando o hash muda, então tamanho e data ficam estáveis entre boots da mesma build. Procurar a nota `.note.gnu.build-id` na memória não deu certo: a varredura achou outros bytes antes. Procure `/proc/self` no código de qualquer jogo novo.
@@ -49,6 +58,46 @@ O `.chd` fica de fora: a libchdr já lê e guarda por hunk.
 `nx_malloc.cpp` atende de 16 a 2048 bytes em 24 classes, numa arena de 48 MB tirada do próprio newlib (`__real__memalign_r`), dividida em runs de 64 KB. Cada classe tem uma lista livre sob um `Mutex` da libnx. O resto vai para o dlmalloc.
 
 **Armadilha:** o `realloc`, o `calloc` e o `memalign` do newlib chamam `_malloc_r` de outro objeto, ou seja, pelo wrap. Se receberem um bloco da arena, tratam-no como chunk do dlmalloc e corrompem o heap. Embrulhe os seis: `_malloc_r`, `_free_r`, `_realloc_r`, `_calloc_r`, `_memalign_r` e `_malloc_usable_size_r`.
+
+## Pipeline de threads com filas (God of War, 2026-12-12)
+
+Um runtime com várias threads em cadeia (EE → VU1 → montagem do GS → worker GL → host) anda no ritmo da etapa mais lenta, e as outras esperam espaço na fila. O perfil por amostragem mostra isso como esperas, não como custo. O roteiro que funcionou:
+
+- **Ache a etapa que nunca espera a seguinte.** Agrupe as amostras de espera de cada thread pelo primeiro chamador fora da libc (`build/prof/waits.py`, no mesmo formato do `busy.py`). No God of War, a montagem do GS passava 57% esperando espaço na fila do worker GL, e o VU1 29% esperando a montagem: o gargalo era o worker GL.
+- **Fila mais funda só ajuda se ninguém esperar a fila esvaziar.** Uma chamada síncrona no fim da fila (apresentar o quadro, ler a VRAM) espera tudo o que está na frente. Com a fila 16 vezes mais funda, o latch do quadro passou de 27 para 220 ms. Coloque essas chamadas *na* fila e receba o resultado por callback (veja `switch/gow/patches/async-ram-present.patch`).
+- **Meça o atraso, não só a taxa.** Para uma fila mais funda, registre o tempo entre pedir o quadro e recebê-lo (`GOW_PRESENT_DIAG=1` no God of War). Uma taxa maior com 200 ms de atraso piora o jogo.
+- **Uma partida varia até 50%.** O mesmo ajuste deu 17 e 11,8 quadros por segundo em duas partidas: o que está na tela depende de onde o personagem parou. Compare médias de várias rodadas alternadas (`switch/gow/tools/ab_ship.sh`), nunca uma janela só.
+
+- **Meça o teto de cada etapa antes de otimizá-la.** Descarte o trabalho a jusante e veja se a taxa sobe. No God of War, `PS2X_GS_DISCARD_DRAWS=1` pula o renderer inteiro, e o navio continuou a ~15,5 fps, igual a com os desenhos: o renderer, que o perfil apontava, não era mais o limite, e sim a VU1. Duas a quatro semanas de deko3d teriam rendido quase nada. Faça esse teste antes de qualquer reescrita grande.
+- **O perfil por amostragem conta como ocupada uma thread que espera núcleo.** O profiler pausa a thread e lê onde ela está, esteja ela rodando ou pronta na fila do agendador. Como o Horizon não reveza threads de mesma prioridade, duas threads pesadas no mesmo núcleo aparecem as duas "99% ocupadas". Antes de concluir que uma etapa é cara, confira no log do `nx_threads` em que núcleo cada thread está.
+- **Dê um núcleo só para a etapa crítica.** O aplicativo tem os núcleos 0 a 2. No God of War, a VU1 e o EE preferiam o núcleo 1, e o worker GL e o áudio, o núcleo 2. Com a VU1 sozinha no 1 (`NX_THREAD_CORES=1:1:2,...`), o EE no 2 e o worker GL no 0, junto com o host (que quase só dorme), a tela de título foi de 33,5 para 35,0 fps, sem recompilar. Os números de cada jogo ficam na ficha dele.
+
+Armadilhas encontradas nesse caminho:
+
+- **`WaitTime` da raylib não dorme no Switch.** Sem `SUPPORT_PARTIALBUSY_WAIT_LOOP` com sleep da plataforma, o limitador de quadros dela é um spin, que ocupou o núcleo do host. Desligue o limitador (no God of War, `TOBIICHI_VENTANA_FPS=0` com `TOBIICHI_VSYNC=1`) e deixe o vsync ritmar.
+- **Divida os núcleos pelo tempo real de CPU, não pelo profiler.** `svcGetInfo(InfoType_ThreadTickCount)` por thread, a cada poucos segundos (`nx_threads::busyLine`), mostra quanto cada uma rodou de fato. O profiler por amostragem e os contadores de tempo do runtime contam espera por núcleo. No God of War, a VU1 parecia lenta, mas estava dividindo o núcleo com o EE enquanto outro núcleo ficava pela metade.
+- **Aplique em lote e meça uma vez.** A/B por item, com variação de 5-8% entre partidas e ~40 min por rodada, consumiu horas sem conclusão. Juntar tudo o que a análise sustenta e medir uma vez no fim deu o maior salto da noite.
+- **Prioridade maior só para thread que bloqueia.** O Horizon não reparte o núcleo entre threads de mesma prioridade, então subir a da etapa crítica parece ganho fácil (`NX_THREAD_PRIO`). No God of War, a VU1 a 0x2B (uma acima das outras, 0x2C) dividia o núcleo 1 com o EE, gira à espera de pacotes e deixou o áudio mudo por segundos no navio. Antes de manter uma prioridade, confira se toda thread de saída (áudio, apresentação) segue sendo chamada.
+- **`threadCreate` da libnx não passa pela numeração do `nx_threads`.** Threads auxiliares do porte criadas direto na libnx não deslocam o núcleo e a prioridade que `NX_THREAD_CORES` dá às threads do upstream (pela ordem de criação). Use `switch/gow/src/side_thread.h` para elas.
+- **O núcleo 3 existe.** (O teste abaixo foi feito com a trava de quadros presa a um relógio atrasado: o "não mudou" não vale como conclusão.) Com `highest_cpu_id` 3 no NPDM (`main.npdm` no exefs), o jogo pode criar threads no núcleo 3, que o sistema usa para os serviços. No God of War, mover uma etapa para lá não mudou a taxa.
+- **Intervalo de swap 2 no host** (`eglSwapInterval`) libera trava e GPU para a etapa de render, mas só vale quando o host apresenta mais vezes que o jogo troca de quadro.
+
+- **Meça fora da primeira fase.** O código nativo de VU1 vem dos microprogramas gravados, e o que não foi gravado cai no interpretador, dezenas de vezes mais lento. No PC um JIT esconde isso. No God of War só o convés estava coberto. Se uma fase é muito mais lenta que outra, procure `stepInterpreted` no perfil antes de otimizar, e capture todas as fases ([como](../jogos/god-of-war/desempenho.md#microprogramas-sem-código-nativo-2026-12-13-tarde)).
+
+## Queda lenta com o tempo: lista de recursos do nouveau
+
+Medições de poucos minutos não mostram o que acumula. No God of War, uma partida deixada parada na mesma cena foi de 30 fps a 14 em ~25 minutos, com a thread principal subindo de 16% para 78% de um núcleo.
+
+Causa, no nouveau do switch-mesa 20.1.0 (`nvc0_switch_pipe_context`, `nve4_compute_validate_surfaces`):
+
+- cada troca entre os contextos GL do processo marca todas as imagens como alteradas;
+- a validação do compute soma a imagem à lista `NVC0_BIND_CP_SUF`, sem esvaziá-la antes;
+- a lista só é esvaziada quando a associação da imagem **muda** (`nvc0_bind_images_range`). Quem envia sempre para a mesma textura, como o host com o quadro do jogo, nunca a muda;
+- cada `glDispatchCompute` percorre a lista inteira.
+
+Correção (`switch/gow/src/gs_upload.cpp`): alternar o acesso da imagem entre `GL_WRITE_ONLY` e `GL_READ_WRITE` a cada envio. Para o shader não muda nada; para o driver a associação é outra, e a lista é esvaziada.
+
+Para achar esse tipo de problema, compare o perfil por janela de tempo, não a soma: a função que cresce de uma janela para a outra é a suspeita. **Antes de entregar, deixe o jogo aberto meia hora e compare o fps do começo com o do fim.**
 
 ## Custo por instrução do código gerado (PS2Recomp)
 
@@ -89,6 +138,38 @@ Isso acontece centenas de milhares de vezes por quadro.
 
 **Correção:** o wrap faz o caminho de chamada inline, passo a passo igual ao do upstream: checkpoint, chamada, as mesmas regras de retorno. Saltos, retornos e funções ausentes continuam no caminho do upstream.
 
+### Inline que o GCC recusa (God of War, 2026-12-12)
+
+O código gerado é compilado em lotes de unidade (centenas de arquivos por `.cpp`), e cada função gerada é grande. Com isso, o GCC estoura os seus limites de crescimento (`inline-unit-growth`, `large-function-growth`) e passa a deixar fora de linha até funções `inline` de três instruções. O upstream é feito e medido com clang, que inlina esses trechos. No God of War, o checkpoint de relógio do EE (`EeCheckpointClock::advanceQuiet`, dentro de `PS2Runtime::eeCheckpointDue`), que roda dezenas de milhões de vezes por segundo, virou uma chamada em cada ponto do código gerado. No código com registradores locais (`ps2_cg.h`), cada chamada ainda obriga a salvar e restaurar os registradores do guest em volta dela.
+
+**Como achar:** liste os símbolos com tamanho e conte as cópias locais da mesma função pequena. Uma cópia por lote de unidade é o sinal de que ela não foi inlinada.
+
+```sh
+aarch64-none-elf-nm -C -S build/gow-nx/gow.elf > gow.nm
+awk '($3=="t"||$3=="W"||$3=="T") && length($2)==16 {sz=strtonum("0x"$2); n=""; for(i=4;i<=NF;i++) n=n" "$i; sub(/ \[clone [^]]*\]/,"",n); if (sz<=256) {c[n]++; s[n]=sz}} END {for (k in c) if (c[k]>=4) print c[k], s[k], k}' gow.nm | sort -rn | head
+```
+
+As `Ps2FastReadWrapped`/`Ps2FastWriteWrapped` aparecem na lista, mas são `PS2_NOINLINE` de propósito (acesso que dá a volta no fim da RAM, raro). O `Ps2IsSpecialAddress` também fica fora de linha de propósito: só o acesso fora da RAM (scratchpad, MMIO) chega nele.
+
+**Correção:** `switch/gow/patches/inline-hot-helpers.patch` põe `__attribute__((always_inline))` em `advanceQuiet`, `eeCheckpointDue`, `eeCheckpointQuiet` e `Ps2ScratchpadFastPtr`. O patch é a última opção da lista de técnicas, mas aqui ela é a única: são funções-membro de um header que o código gerado inclui, e sombrear `ps2_runtime.h` inteiro seria pior. As 830 cópias viraram uma. Como muda um header do código gerado, o jogo recompila as ~6.400 unidades.
+
+### PGO (otimização guiada por perfil)
+
+O upstream do God of War mediu ~9% na VU1 com PGO do clang. O build do Switch tem a opção `GOW_PGO`:
+- `generate`: build instrumentado (`-fprofile-generate=sdmc:/gowpgo`). Uma thread grava os contadores quando passam `GOW_PGO_DUMP_SECS` (env.txt, padrão 240) do início, porque o jogo nunca sai sozinho e a gravação de saída do libgcov nunca roda.
+- `use`: build normal otimizado a partir dos `.gcda` em `GOW_PGO_DIR` (padrão `build/gow-pgo-data`), com `-fprofile-partial-training`.
+
+`sh switch/gow/tools/pgo_train.sh [segundos] [pasta do build]` instala o build instrumentado como substituição de exefs, joga até o navio, espera o `[pgo] dump done` no log, copia os `.gcda` do SD e tira a substituição.
+
+Armadilhas do GCC hospedado no Windows:
+- Com `-fprofile-generate=DIR`, o nome do arquivo é `DIR\<caminho do objeto com # no lugar de />.gcda`, usando o separador do Windows. O FAT do SD recusa `\`. O build instrumentado embrulha `fopen` (`switch/gow/src/gow_pgo.cpp`) e troca a barra.
+- Sem `-fprofile-prefix-path`, o caminho do objeto vem inteiro (`C~\Github\...`). O prefixo precisa estar na forma que o `getpwd` do GCC devolve, `C:\...`, com o C maiúsculo: a comparação diferencia maiúsculas, e com `c:\` o GCC só avisa `does not start with profile prefix`. O CMake converte o `/c/...` do MSYS.
+- O perfil precisa casar com o código: uma mudança em header do código gerado (como o patch de inline) invalida o perfil. Treine de novo depois dela.
+- **O profiler de chamadas indiretas do libgcov derruba o jogo.** Ele guarda o estado em variáveis thread-local, e com o modelo de TLS do build (`-mtp=soft`, local-exec) dá Data Abort em `__gcov_indirect_call_profiler_body`. Use `-fno-profile-values` (só contagem de arestas).
+- **Não instrumente o código que roda antes do `main`.** Com alocador, threads, caminhos e startup instrumentados, o build instrumentado ficou em tela preta, sem nem abrir o log. O CMake tira a instrumentação desses arquivos (`-fno-profile-arcs` por arquivo).
+- **Os contadores não são atômicos.** Threads disputam os mesmos contadores, e o build `use` para com `corrupted profile info: number of executions for edge ... thought to be -1`. Compile o `use` com `-fprofile-correction`, ou o `generate` com `-fprofile-update=atomic` (mais lento para treinar).
+- **Itere sem PGO e deixe o PGO para o build final.** Com o PGO, qualquer mudança de flag recompila tudo (~45 min no God of War), e o perfil fica velho a cada mudança no código gerado.
+
 ## GPU
 
 ### Teto de quadros
@@ -97,6 +178,16 @@ O padrão do upstream é `frame_rate_cap = 60`. Uma instalação sem `settings.i
 
 `nx_startup.cpp` agora escreve um `settings.ini` inicial com `frame_rate_cap = 30`. Numa edição, ele copia o da pasta compartilhada, se existir. O upstream completa as outras linhas com o template dele.
 
+### O relógio do guest
+
+Em runtimes que contam ciclos no código recompilado (PS2Recomp), o relógio do console emulado anda pelos ciclos contados enquanto o jogo calcula. Se o aparelho gasta mais tempo real que isso, o relógio atrasa e ninguém o recupera: o jogo fica em câmera lenta, o som atrasa, e toda espera medida nele (uma trava de fps, por exemplo) dura mais do que deveria. No God of War, 33 ms viraram 45, e o jogo parou em 22,4 fps por um dia inteiro de otimizações que não apareciam ([números](../jogos/god-of-war/desempenho.md#o-relógio-do-jogo-atrasado-2026-12-13-tarde)).
+
+**Antes de otimizar, confira duas coisas em qualquer jogo:**
+1. a razão entre o relógio do guest e o real na cena pesada. Tem de ser 1,00;
+2. onde a thread do jogo espera na cena pesada. Se for na trava de fps, o número medido é o da trava.
+
+E meça sempre com a trava desligada pelo menos uma vez.
+
 ### Resolução dinâmica
 
 O frontend desenha a cena numa fração do tamanho da imagem, e o blit linear para a tela faz o aumento. A decisão é tomada uma vez por segundo, com os números do `[pace]`:
@@ -104,6 +195,8 @@ O frontend desenha a cena numa fração do tamanho da imagem, e o blit linear pa
 - **sobe um degrau** depois de 4 s seguidos com o pior quadro abaixo de 55%.
 
 Cada troca refaz as imagens da cena no tamanho novo, o que custa uma espera pela GPU uma vez. Por isso a troca é lenta. O `render_scale` do `settings.ini` é o máximo. O log mostra `[nx] render scale N%`.
+
+**Variante do GS do PS2Recomp (God of War II):** a escala interna do backend GL (`PS2X_GS_HW_SCALE`) muda com o jogo rodando. `setScale` refaz cada alvo e cada profundidade no tamanho novo com `glBlitFramebuffer`, e a decisão é tomada a cada quadro pelo fps e pelo atraso da GPU, com espera que dobra quando a subida falha (`switch/gow2/src/dynamic_scale.cpp`, `GOW_DYN_SCALE=1,1.25,1.5`). Nas lutas, com a VU1 cheia, ela fica em 1x. Nas partes leves, sobe sozinha. Serve para qualquer jogo nesse backend.
 
 ### Clocks reaplicados
 
@@ -178,3 +271,25 @@ O mapa de contagens só é atualizado depois de soltar a thread, para não trava
 - **Saída:** a cada 30 s grava `profile/NNN.txt` com linhas `contagem pc chamador...`, em offsets do `.text`.
 - **Dar nome:** `switch/tools/profile_report.sh` resolve os offsets com `aarch64-none-elf-addr2line -f -C -e <elf>`. Ponha o `devkitA64/bin` no PATH.
 - **Quanto tempo é espera:** a espera em `svcWaitProcessWideKeyAtomic` na thread do jogo é o agendador ocioso até o próximo vblank. É folga, não custo.
+
+## Overclock seguro no Mariko (Horizon OC, 2026-12-13)
+
+Sem kip de overclock, o `pcv` limita a CPU do Mariko a 1785 MHz: um `clkrstSetClockRate(1963500000)` lê de volta 1785. O que destrava é um *loader kip* que substitui o `loader` do Atmosphère e corrige as tabelas do `pcv`. Hoje o mantido é o [Horizon OC](https://github.com/Horizon-OC/Horizon-OC); o OC Switchcraft EOS foi arquivado e o Switch-OC-Suite, descontinuado.
+
+- **A versão do kip tem que bater com a do Atmosphère**, ou a tela fica preta no boot. A versão do console está no cabeçalho do `atmosphere/package3`: a palavra em 0x3C, `0x010b0100`, quer dizer 1.11.1, e a de 0x38, `0x16010000`, firmware 22.1.0. Para o 1.11.1, a versão do Horizon OC é a 1.2.1 (a nota de lançamento diz "Recompiled for ams 1.11.1"); para o 1.12.2, a 2.6.1.
+- **Copie só o `atmosphere/kips/hoc.kip`.** O `dist.zip` inteiro troca o sys-clk instalado pelo dele.
+- **Os padrões não são só CPU.** A configuração fica na tabela `CUST` dentro do kip (sem compressão na 1.2.1, em 0x4B18C). A 1.2.1 sobe o teto da memória para 1866 MHz; as 2.x, para 2133 MHz, com undervolt na GPU. Para deixar só a CPU destravada, edite no kip `marikoEmcMaxClock` (+0x20) para 1600000 e as latências (+0x4C, +0x50) para 32 e 14. Antes de editar, confira cada valor contra o `customize.cpp` da mesma tag.
+- **CPU segura:** 1963,5 MHz é o valor nominal do T214 (`marikoCpuMaxClock`), com teto de 1120 mV (`marikoCpuMaxVolt`, o valor nominal da Nvidia) e sem undervolt. Acima disso a tensão sobe; não usamos.
+- **Hekate:** uma entrada nova, cópia da de sempre, com `kip1=atmosphere/kips/hoc.kip`. A entrada original fica como rota de volta. Sem autoboot, quem escolhe a entrada no boot é a pessoa.
+- **O kip derruba o patch de assinatura.** Ele substitui o `loader`, e o `.nosigchk` do `bootloader/patches.ini` (ou o `.ips` de `kip_patches/loader_patches`) é amarrado ao build ID do loader original. Os jogos comerciais abrem, mas todo NSP assinado por nós dá **2009-0011** ("Não foi possível iniciar o software"). A correção é o mesmo byte no kip (`cmp w0, w1` → `cmp w0, w0`): `py switch/gow/tools/sign_hoc_kip.py hoc.kip hoc-sig.kip`, enviar como `atmosphere/kips/hoc.kip` e reiniciar.
+- **O efeito no console inteiro:** o kip só destrava o teto, e cada jogo segue no clock normal até alguém pedir mais. A exceção é o modo boost do sistema (carregamentos), que passa de 1785 para 1963,5 MHz (`marikoCpuBoostClock`). No console de teste, desde 2026-12-13, `[Unlocked]` carrega o kip e `[Unlocked sem OC]` é a volta. Ao atualizar o Atmosphère, entre pela sem OC e troque o kip pela versão correspondente.
+- **O jogo pede o clock sozinho** (`gow_nx_startup.cpp`: 1963,5, depois 1785). Um sys-clk sem perfil para o título pode devolver a CPU ao padrão quando o contexto muda, por exemplo ao encaixar na base; o log `[gow-nx] clock` mostra o que o console concedeu.
+
+## O clock pedido uma vez só pode se perder (2026-12-14)
+
+O jogo pede o clock máximo em `userAppInit`. Na mesma hora o sistema encerra o modo acelerado de carregamento (CPU a 1963,5, GPU a 76,8). Se o encerramento vem depois do pedido, a CPU volta a 1020 MHz e fica assim até fechar, embora o log do jogo diga 1963. É uma corrida: entre nove aberturas do God of War, aconteceu em uma, e a primeira luta caiu de 28 para 18 fps.
+
+- **Como reconhecer:** todos os custos sobem pela mesma razão (1963/1020 = 1,92), inclusive em telas paradas, no menu. Uma regressão de código não faz isso.
+- **Como provar:** `sdmc:/config/sys-clk/log.txt`, que registra cada troca com a hora, mesmo sem perfil para o título.
+- **Correção:** uma thread auxiliar confere os três clocks a cada segundo e pede de novo o valor concedido no início, sem passar dele (`keepClocks` em `switch/gow/src/gow_nx_startup.cpp`), só com o jogo em foco. O GH Classic já fazia isso (`nx_keep_clocks`, `switch/src/nx_startup.cpp`), por causa do menu HOME e da base; ao portar outro jogo, leve essa parte junto.
+- **Antes de comparar duas versões**, confira o clock das duas sessões.

@@ -76,6 +76,28 @@ Registre na ficha de cada jogo:
 - **Wraps do jogo:** quais e por quê.
 - **Tempo gasto por etapa:** é o número que diz onde a ferramenta economiza mais.
 
+## Lições de desempenho para a ferramenta (God of War, 2026-12-12)
+
+- **A ferramenta deve medir o teto de cada etapa sozinha**, antes de propor otimização: rodar com o trabalho a jusante descartado (no PS2Recomp, `PS2X_GS_DISCARD_DRAWS=1`) e comparar a taxa. Um perfil por amostragem sozinho engana ([09](09-desempenho.md)).
+- **A divisão de núcleos deve ser um parâmetro do manifesto**, testado automaticamente (o `NX_THREAD_CORES` permite isso sem recompilar), com a etapa mais pesada sozinha num núcleo.
+- **Bancos determinísticos:** uma cena que dá a mesma imagem toda vez (a tela de título do God of War, ±0,2 fps entre rodadas) serve para A/B rápido. Uma cena de jogo varia até 50% e precisa de várias rodadas alternadas.
+- **Referências antes de código:** [13-referencias.md](13-referencias.md) lista quem já resolveu cada parte. O dkgl e a verificação de microprogramas da VU1 pacote a pacote são peças reaproveitáveis entre jogos.
+
+## Lições do God of War II: o segundo jogo no mesmo runtime (2026-12-14)
+
+O God of War II levou um dia, do zero ao NSP definitivo, porque o runtime, o renderer e a camada do Switch vieram do I. Para o próximo jogo do PS2Recomp (Bully, Midnight Club 3), na ordem em que custaram tempo:
+
+1. **Separe o que é do jogo antes de compilar.** Todo arquivo da camada do Switch que cita um endereço do jogo anterior (wraps de `sub_XXXX`, `frame_cap`, módulos de truque) sai do link, ou vira por jogo. Escrever num endereço do jogo errado não dá erro: corrompe a memória em silêncio. Um `grep -rn "0x[0-9a-fA-F]\{6\}" switch/<jogo>/src` acha quase todos.
+2. **Disco original, e confira o SHA-1 do executável** contra o do projeto de onde veio o mapa de funções. Um disco modificado com o mesmo executável muda os dados e cria "bugs" que não são do porte (no GoW II, o Kratos sem cabeça).
+3. **Capture todo microprograma da VU1 antes de entregar para jogar.** VU1 a ~97% com o GS quase parado é a assinatura de programa sem código nativo (8 fps no pátio do Colosso até capturar). Use o salto de fase do jogo (`GOW_WARP`) para passar por todas as fases num teste sozinho.
+4. **Nunca `malloc`/`free` num caminho por pacote entre threads.** A trava global do heap do newlib faz uma thread esperar a outra: a fila do GS com `malloc` derrubou o jogo para 9–12 fps. Reserve tudo na partida.
+5. **Meça a ocupação real de cada thread** (`GOW_NX_BUSY=1`, tempo de CPU de cada thread) antes de propor mais núcleos. O perfil por amostragem conta espera como trabalho num núcleo dividido. No GoW II, a VU1 a 99% num núcleo e os outros dois a 188% de 200% mostraram que dividir a VU1 não tinha para onde ir.
+6. **Bancada antes de build.** Uma mudança no código gerado da VU1 só vale se a bancada de tarefas gravadas (`switch/gow2/tools/vu1_bench/`) mostrar ganho acima do ruído (±6%) e o mesmo digest por tarefa. A última rodada do GoW II foi descartada assim em uma hora, sem build de console.
+7. **Só conte fps de tempo jogado.** Menu, vídeo, pausa e carregamento ficam de fora da média: separe pelas janelas em que a VU1 trabalha (`vu_ms` alto).
+8. **Instalação:** o `hacbrewpack` sempre gera a versão 0. Desinstale antes de reinstalar, ou use o sysmodule com o `install.c` corrigido, senão cada reinstalação deixa ~8 GB órfãos no SD.
+
+O que se repete e vira peça da ferramenta: o salto de fase para testes, o roteiro de controle (`*_PAD_SCRIPT`), a captura de microprogramas faltantes durante o jogo, a bancada de VU1, o `[gow-perf]` com `guest_flip_hz` e a resolução dinâmica do GS.
+
 ## Perguntas em aberto
 
 - **Gerar o renderer:** dá para gerar automaticamente o lado GPU a partir de um renderer Vulkan? O mapeamento de [07](07-renderer.md) é mecânico em boa parte (push constants, sets, barreiras). O lado de pipelines e render passes ainda é manual.

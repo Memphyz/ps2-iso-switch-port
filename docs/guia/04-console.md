@@ -56,7 +56,7 @@ O `<tick>` no nome é segundos desde 1970: `date -d @<tick>` diz quando foi. Par
 - **Causa:** a thread de áudio do SDL é uma pthread comum, na prioridade 0x2C, igual às do jogo. O Horizon não reveza threads de mesma prioridade por tempo, então uma thread do jogo em espera ativa impede a de áudio de rodar.
 - **Correção:** `switch/src/nx_trace.cpp` embrulha `SDL_OpenAudioDeviceStream`. Na primeira chamada do callback, move a thread para o núcleo 2 com prioridade 0x28 (`svcSetThreadCoreMask`, `svcSetThreadPriority`).
 - **Música que para de vez:** o áudio do SDL no Switch (`SDL_switchaudio.c`) usa dois buffers e fica em loop no `audrenWaitFrame` até o renderer dizer que o buffer está tocando. Às vezes ele fica preso ali.
-  - **Correção:** `nx_trace.cpp` embrulha `audrvVoiceAddWaveBuf` e `audrenWaitFrame`. Depois de 200 ms sem buffer novo, para a voz, marca os buffers como concluídos, reenfileira o último e religa a voz.
+  - **Correção:** `nx_audren_watchdog.cpp` (vale para todo jogo que toca pelo SDL; tirado do `nx_trace.cpp` em 2026-12-13, porque o God of War não o tinha) embrulha `audrvVoiceAddWaveBuf` e `audrenWaitFrame`. Depois de 200 ms sem buffer novo, para a voz, marca os buffers como concluídos, reenfileira o último e religa a voz.
   - O log mostra `[audio] device restarted`.
 - **Regra para qualquer porte:** toda thread de tempo real (áudio, vídeo) precisa de núcleo e prioridade definidos à mão.
 

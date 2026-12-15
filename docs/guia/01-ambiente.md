@@ -52,6 +52,13 @@ O `-l` carrega o `/etc/profile.d/devkit-env.sh`, que define `DEVKITPRO=/opt/devk
 
 Regra geral: **um caminho `/c/...` (MSYS) que chega a um executável nativo do Windows quebra.** O GCC do devkitA64 é nativo. Prefira ferramentas que gravam caminhos sem convertê-los, como o Ninja.
 
+## Memória e jobs do Ninja
+
+O Ninja abre por padrão um compilador por núcleo e não olha a memória. Código gerado em arquivos grandes pede muito mais que o normal: no God of War, cada `cc1plus` da VU1 (fontes de 1,7 a 2,4 MB) ocupa de 1 a 1,3 GB, e 14 deles esgotaram os 24 GB do PC. O sistema encerrou o build, mas os compiladores já abertos seguiram rodando soltos.
+
+- Calcule os jobs pela memória livre: `(livre - folga) / 1,3 GB`. Com 24 GB, `ninja -j 6`.
+- Depois de um build interrompido, confira se sobrou `cc1plus` ou `ninja` e encerre os que forem desse build. Rodar o Ninja de novo retoma de onde parou.
+
 ## Ferramentas no lado do PC (upstream)
 
 Cada projeto de recompilação traz o próprio recompilador e scripts, que rodam no Windows, fora do MSYS2. O que foi preciso em cada jogo fica na ficha dele; por exemplo, [o PS2Recomp do GH Classic](../jogos/gh-classic/build.md).

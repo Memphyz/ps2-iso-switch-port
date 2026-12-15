@@ -5,25 +5,27 @@ Uma pasta por jogo, com o que só vale para ele. Para começar um jogo novo, cop
 | Jogo | Console | Recompilador | Estado | Ficha |
 |---|---|---|---|---|
 | GH Classic (Guitar Hero II, GH1, Rocks the 80s) | PS2 | PS2Recomp | jogável a 30 fps, como NRO e NSP | [gh-classic](gh-classic/README.md) |
+| God of War (PS2, NTSC-U) | PS2 | PS2Recomp (via gow-native-pc e Tobiichi-Port) | jogável no console a ~30 fps, NSP instalado | [god-of-war](god-of-war/README.md) |
+| God of War II (PS2, NTSC-U) | PS2 | PS2Recomp (runtime do God of War I + GoW2-nativo-PS2) | jogável no console, NSP instalado: ~28 fps de média em jogo (cap 30), quedas a 20–25 nas lutas pesadas pela VU1; resolução dinâmica 1x a 1,5x | [god-of-war-2](god-of-war-2/README.md) |
 
 ## Matriz comparativa
 
 Uma coluna por jogo. É a base de estudo para a ferramenta automatizada ([guia/11-automacao.md](../guia/11-automacao.md)). Quando o mesmo achado aparece em dois jogos, ele é um candidato a virar padrão do porte ou da ferramenta.
 
-| Aspecto | GH Classic |
-|---|---|
-| Console / recompilador | PS2 / PS2Recomp |
-| API gráfica do upstream | Vulkan (2 arquivos, ~5 mil linhas, 8 shaders) |
-| Desenho | renderer nativo (engine interceptado) |
-| Biblioteca de plataforma | SDL3 |
-| Troca de thread do console | exceção C++ |
-| Arquivos gerados | 12.264 |
-| Erros de compilador (arquivos) | 6 de ~220 |
-| Problemas de runtime do guia 06 | todos os 7 |
-| Problemas de runtime novos | scripts DTA lentos no boot |
-| Linhas de renderer escritas | ~3.000 (renderer + frontend) |
-| Wraps do jogo | 4 (`main`, `rereadGraphics`, `ownsControllers`, `lastGame`) |
-| Travadinha principal | leitura do disco setor por setor |
-| fps alvo / atingido | 30 / 30 |
-| Disco no NSP | sim (instalação portátil) |
-| Duração do porte | 2 dias |
+| Aspecto | GH Classic | God of War | God of War II |
+|---|---|---|---|
+| Console / recompilador | PS2 / PS2Recomp | PS2 / PS2Recomp (estendido) | PS2 / PS2Recomp (runtime do GoW I + GoW2-nativo-PS2) |
+| API gráfica do upstream | Vulkan (2 arquivos, ~5 mil linhas, 8 shaders) | OpenGL 4.3 core + extensões de 4.4/4.5 | OpenGL 4.3, a mesma do GoW I |
+| Desenho | renderer nativo (engine interceptado) | emulação do GS (GL) e do VU1 (CPU) | emulação do GS (GL) e do VU1 (CPU), como no GoW I |
+| Biblioteca de plataforma | SDL3 | raylib | raylib |
+| Troca de thread do console | exceção C++ | EeScheduler do PS2Recomp | EeScheduler do PS2Recomp |
+| Arquivos gerados | 12.264 | — | 6.607 funções (mapa do GoW2-nativo-PS2) |
+| Erros de compilador (arquivos) | 6 de ~220 | — | 0: a camada do Switch veio pronta do GoW I |
+| Problemas de runtime do guia 06 | todos os 7 | — | nenhum novo |
+| Problemas de runtime novos | scripts DTA lentos no boot | — | `argc`/`argv` e `ioman` do boot, pilhas de interrupção dentro da memória do jogo, `malloc` na fila do GS |
+| Linhas de renderer escritas | ~3.000 (renderer + frontend) | — | ~300 (texturas guardadas pelo conteúdo, troca de escala) |
+| Wraps do jogo | 4 (`main`, `rereadGraphics`, `ownsControllers`, `lastGame`) | — | os do GoW I que citam endereço saíram; `frame_cap` com os endereços do 2 |
+| Travadinha principal | leitura do disco setor por setor | — | microprograma da VU1 sem código nativo (8 fps até capturar tudo) |
+| fps alvo / atingido | 30 / 30 | 30 / — | 30 / ~28 de média em jogo, 20–25 nas lutas pesadas (VU1 a 99%) |
+| Disco no NSP | sim (instalação portátil) | — | sim, as duas camadas no romfs (8,6 GB) |
+| Duração do porte | 2 dias | — | 1 dia, do zero ao NSP definitivo |

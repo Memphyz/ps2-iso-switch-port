@@ -1,11 +1,11 @@
 # ps2-iso-switch-port
 
-Port do GH Classic (recompilação estática do Guitar Hero II de PS2, `upstream/GHClassic`) para rodar nativo no Nintendo Switch 1 (Atmosphère), como NRO (pelo hbmenu) ou NSP (instalado).
+Ports de jogos de PS2 recompilados estaticamente para rodar nativos no Nintendo Switch 1 (Atmosphère), como NRO (pelo hbmenu) ou NSP (instalado). Jogos: GH Classic (Guitar Hero II, `upstream/GHClassic`, pronto) e God of War I (`upstream/gow-native-pc` + `upstream/Tobiichi-Port`, começando; ficha em `docs/jogos/god-of-war/`).
 
 ## Regras
 
 - **Documentar enquanto porta.** A cada marco (toolchain, runtime, sondagem no console, SDL3, renderer, empacotamento), atualizar `docs/` na mesma sessão: o que foi feito, comandos exatos, ferramentas e versões, armadilhas e becos sem saída. O repositório é base para portar **vários jogos** e para estudar uma ferramenta de porte automatizada. O que é genérico vai em `docs/guia/`; o que é de um jogo vai em `docs/jogos/<jogo>/` (modelo em `docs/jogos/_modelo.md`), e a matriz em `docs/jogos/README.md` ganha a coluna do jogo. Um achado que se repete em outro jogo sobe para o guia. Ao mexer em `switch/`, manter `docs/guia/10-modulos.md` (genérico ou do jogo) em dia. Docs em português.
-- **Não editar `upstream/`.** O GHClassic é um submódulo fixo. O que o Switch precisa vai em `switch/`, com estas técnicas, nesta ordem de preferência:
+- **Não editar `upstream/`.** Os upstreams são submódulos fixos. O que o Switch precisa vai em `switch/`, com estas técnicas, nesta ordem de preferência:
   1. header que sombreia o do upstream em `switch/src/` (vem antes no include path);
   2. header de compatibilidade em `switch/compat/` para o que falta no newlib/libnx;
   3. `switch/compat/prelude.h`, incluído à força em toda a camada de jogo;
@@ -18,6 +18,10 @@ Port do GH Classic (recompilação estática do Guitar Hero II de PS2, `upstream
 | Caminho | O que é |
 |---|---|
 | `upstream/GHClassic` | submódulo, versão fixa (v0.9.2) |
+| `upstream/gow-native-pc` | submódulo (`3ee49ad`): pipeline do PC do God of War, patches do runtime. Roda numa cópia em `build/gow-pc`, nunca no submódulo |
+| `upstream/Tobiichi-Port` | submódulo (`471c831`, o commit do `engine/runtime.toml` do gow-native-pc): runtime PS2Recomp estendido e config do God of War |
+| `upstream/GoW2-nativo-PS2` | submódulo (`5145dad`): mapa de funções, config e overrides do God of War II |
+| `switch/gow/`, `switch/gow2/` | os projetos do God of War I e II, separados; o I está estável e só ganha build novo por desempenho medido |
 | `switch/cmake/deps.cmake` | bibliotecas do jogo nas versões do upstream; SDL3 da branch `switch-sdl-3.4` do devkitPro |
 | `switch/cmake/upstream.cmake` | lê do `CMakeLists.txt` do upstream a lista de fontes e os dados embutidos |
 | `switch/src/` | código do Switch e headers que sombreiam os do upstream |
