@@ -1,0 +1,38 @@
+God of War II: interrupt stacks out of the game's heap (they started at 0x01FE8000; the heap ends at 0x01FF7FF8).
+
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp b/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2260,6 +2260,16 @@
+         limit = std::max(base, ps2RelocateKernelPools(limit));
+     m_privateGuestHeapBase = base;
+     m_privateGuestHeapLimit = limit;
++    // God of War II: its heap ends at 0x01FF7FF8, right below the main thread's stack, so interrupt stacks taken from
++    // the top of RAM were inside it, and a level that fills the heap and the handlers overwrote each other. They go to
++    // the free RAM between the kernel and the private heap.
++    constexpr uint32_t kUserRamStart = 0x00080000u;
++    if (base > kUserRamStart && base < 0x00100000u)
++    {
++        std::lock_guard<std::mutex> stackLock(m_asyncCallbackStackMutex);
++        m_asyncCallbackStackFloor = kUserRamStart;
++        m_asyncCallbackStackTop = base;
++    }
+     // Si el heap ya existe y no tiene bloques en uso, se mueve ya; si no, al siguiente SetupHeap.
+     const bool inUse = std::any_of(m_guestHeapBlocks.begin(), m_guestHeapBlocks.end(),
+                                    [](const GuestHeapBlock &block) { return !block.free; });
+@@ -2312,10 +2322,14 @@
+     base &= ~(normalizedAlignment - 1u);
+     if (base < m_asyncCallbackStackFloor || base >= top)
+     {
+-        return 0u;
++        // the range is full: one more from the runtime's private heap, never from the game's memory
++        const uint32_t block = m_privateGuestHeapLimit != 0u ? guestMalloc(allocSize, normalizedAlignment) : 0u;
++        std::fprintf(stderr, "[stack] interrupt stack range full, private heap gave 0x%x\n", block);
++        return block != 0u ? block + allocSize - 0x10u : 0u;
+     }
+ 
+     m_asyncCallbackStackTop = base;
++    std::fprintf(stderr, "[stack] interrupt stack 0x%x-0x%x\n", base, top);
+     return top - 0x10u;
+ }
+ 

@@ -1,0 +1,113 @@
+--- a/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
+@@ -39,6 +39,9 @@
+     void TextureFlush() override;
+     void Sync(GSSyncReason reason) override;
+     PresentationFrame Present(const GSPresentationRequest &request) override;
++    // Switch port (switch/gow/patches): RAM presentation without waiting for the queue. The Present runs on the worker in
++    // command order and hands its frame to `done` there.
++    void PresentAsync(const GSPresentationRequest &request, std::function<void(PresentationFrame &&)> done);
+     bool UsesSharedPresentation() const override { return m_sharedPresentation.load(std::memory_order_acquire); }
+ 
+     bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
+@@ -76,6 +79,7 @@
+         Vertices,
+         Run,
+         Call,
++        CallOnce, // Switch port: a heap std::function<void()>, run once and deleted
+     };
+ 
+     void Enqueue(Op op, const void *payload, uint32_t size);
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
+@@ -347,6 +347,7 @@
+         case Op::Run: return 4u; // header; the n-dependent size is checked below
+         case Op::Present: return sizeof(GSPresentationRequest);
+         case Op::Call: return sizeof(const std::function<void()> *);
++        case Op::CallOnce: return sizeof(std::function<void()> *);
+         }
+         return 0u;
+     };
+@@ -444,6 +445,13 @@
+         case Op::Call:
+             (*readAt<const std::function<void()> *>(payload))();
+             break;
++        case Op::CallOnce:
++        {
++            std::function<void()> *task = readAt<std::function<void()> *>(payload);
++            (*task)();
++            delete task;
++            break;
++        }
+         }
+     }
+ }
+@@ -635,6 +643,15 @@
+     return frame;
+ }
+ 
++// Switch port (switch/gow/patches/async-ram-present.patch): the RAM presentation of Present without RunOnWorker's wait.
++void GSThreadedBackend::PresentAsync(const GSPresentationRequest &request, std::function<void(PresentationFrame &&)> done)
++{
++    auto *task = new std::function<void()>([this, request, done = std::move(done)]() { done(m_inner->Present(request)); });
++    Enqueue(Op::CallOnce, &task, sizeof(task));
++    std::lock_guard<std::mutex> lock(m_producerMutex);
++    PublishLocked();
++}
++
+ bool GSThreadedBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
+ {
+     if (GsInventory::get().enabled())
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -3,6 +3,8 @@
+ // GOW-Port: CPU de referencia por defecto; OpenGL/cola seleccionables.
+ #include "runtime/gs/gs_threaded_backend.h"
+ #include "runtime/gs/gs_shared_present.h"
++// Switch port (switch/gow/patches/async-ram-present.patch): told when an asynchronous RAM presentation stored its frame
++extern "C" void gow_switch_present_ready() __attribute__((weak));
+ #include "gs_diag_clock.h"
+ #include "ps2_log.h"
+ #include "runtime/ps2_perf.h"
+@@ -992,6 +994,41 @@
+     }
+     {
+         std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
++        // Switch port (switch/gow/patches/async-ram-present.patch): GOW_ASYNC_PRESENT=1 queues a RAM presentation behind the
++        // commands already sent and returns; the worker stores the frame when it gets there. The latch no longer waits for
++        // the whole queue, so the caller (switch/gow/src/present_on_flip.cpp) latches once per game flip however deep the
++        // queue is. The frame is stored under the presentation mutex only: the state mutex is held by the GS stage while it
++        // waits for room in that same queue.
++        static const bool asyncPresent = [] {
++            const char *v = std::getenv("GOW_ASYNC_PRESENT");
++            return v && v[0] == '1';
++        }();
++        auto *threaded = asyncPresent && m_backend && !m_backend->UsesSharedPresentation()
++                             ? dynamic_cast<GSThreadedBackend *>(m_backend.get())
++                             : nullptr;
++        if (threaded)
++        {
++            threaded->PresentAsync(request, [this, request](PresentationFrame &&ready) {
++                std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
++                m_hostPresentationRequest = request;
++                m_hasHostPresentationRequest = true;
++                m_hostPresentationRequestIsShared = false;
++                ++m_hostPresentationGeneration;
++                m_hostDiagnosticFrame = {};
++                m_hostDiagnosticGeneration = UINT64_MAX;
++                const bool has = static_cast<bool>(ready);
++                m_hostPresentationWidth = ready.width;
++                m_hostPresentationHeight = ready.height;
++                m_hostPresentationDisplayFbp = ready.displayFbp;
++                m_hostPresentationSourceFbp = ready.sourceFbp;
++                m_hostPresentationUsedPreferred = ready.usedPreferred;
++                m_hostPresentationFrame = std::move(ready.pixels);
++                m_hasHostPresentationFrame = has;
++                if (gow_switch_present_ready)
++                    gow_switch_present_ready(); // the host copies the new frame
++            });
++            return;
++        }
+         if (m_backend)
+         {
+             shared = m_backend->UsesSharedPresentation();

@@ -1,0 +1,47 @@
+God of War II: record the targets of VU1 jumps through a register (GOW_VU1_EDGES), for vu1_regions.py --dyn.
+
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
+--- a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
++++ b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
+@@ -1116,6 +1116,33 @@
+     }
+ }
+ 
++// God of War II port: GOW_VU1_EDGES=<file> appends "<block key> <target pc>" once for each target of a block that ends in
++// JR / JALR, the --dyn list of switch/gow2/tools/vu1_regions.py. Run with GOW_VU1N_INLINE_CHAIN=0 (chainFull sees every exit).
++static void vu1RecordEdge(const uint8_t *code, uint32_t pc, uint32_t pairs, uint32_t next)
++{
++    static const char *path = std::getenv("GOW_VU1_EDGES");
++    if (!path || !*path || pairs < 2u || pairs > 64u)
++        return;
++    uint32_t branch;
++    std::memcpy(&branch, code + ((pc + (pairs - 2u) * 8u) & 0x3FF8u), sizeof(branch));
++    if ((branch >> 25) != 0x24u && (branch >> 25) != 0x25u)
++        return;
++    uint32_t words[128];
++    for (uint32_t i = 0; i < pairs; ++i)
++        std::memcpy(words + i * 2u, code + ((pc + i * 8u) & 0x3FF8u), 8u);
++    const uint64_t key = vu1n::blockKey(pc, words, pairs * 2u);
++    static std::mutex mutex;
++    static std::unordered_set<uint64_t> seen;
++    std::lock_guard<std::mutex> lock(mutex);
++    if (!seen.insert(key ^ (static_cast<uint64_t>(next & 0x3FF8u) * 0x9E3779B97F4A7C15ull)).second)
++        return;
++    if (FILE *f = std::fopen(path, "a"))
++    {
++        std::fprintf(f, "%016llx %04x\n", static_cast<unsigned long long>(key), next & 0x3FF8u);
++        std::fclose(f);
++    }
++}
++
+ // --- regions (Switch port, see VU1RDesc in ps2_vu1_native.h) ----------------------------------------------------------
+ namespace
+ {
+@@ -1413,6 +1440,7 @@
+     using NS = VU1Interpreter::NativeState;
+     VU1Interpreter &vu = *n.vu;
+     NS &ns = *vu.m_native;
++    vu1RecordEdge(static_cast<VU1Interpreter::StepContext *>(n.context)->vuCode, n.pc, static_cast<const NS::Slot *>(n.slot)->pairs, next);
+     static const bool opStatDiag = Detailed && vu1op::enabled(); // patch 65: dynamic opcode mix (bucket = the run's entry PC)
+     const bool opStatOn = opStatDiag && ns.opCats.size() == 2048u;
+     // patch 65: the per-block entry/exit bookkeeping below, timed under patch 62's GOW_VU1_COST (1/16 sample, scaled)

@@ -1,0 +1,79 @@
+Switch port: an XGKICK with nothing queued takes one lock instead of four.
+
+submitAndDrain locked the queue to see it was empty, and drain() locked both mutexes
+again after the callback: 3% of the VU1 thread on the ship, uncontended. An atomic count
+of the queued packets answers the common case; order and serialisation do not change.
+
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
+index f46225b..a881a48 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
+@@ -1,7 +1,18 @@
+ #include "runtime/gs/ps2_gif_arbiter.h"
+ #include <algorithm>
++#include <atomic>
+ #include <cstring>
+ 
++// Switch port (switch/gow/patches/gif-arbiter-fast-path.patch): packets queued in any arbiter, changed under the queue's
++// lock. Every XGKICK comes through submitAndDrain, nearly always with nothing queued, and took four locks to see that;
++// zero here answers it with the drain lock alone. Another thread's submit that lands just after the check is seen by its
++// own drain or the next one, as it was when it landed just after the locked check. (Not a member: the header is in every
++// generated unit.)
++namespace
++{
++    std::atomic<size_t> g_queued{0};
++}
++
+ GifArbiter::GifArbiter(ProcessPacketFn processFn)
+ {
+     setProcessPacketFn(std::move(processFn));
+@@ -78,6 +89,7 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
+         pkt.data.resize(sizeBytes);
+         std::memcpy(pkt.data.data(), data, sizeBytes);
+         m_queue.push_back(std::move(pkt));
++        g_queued.fetch_add(1, std::memory_order_release);
+     }
+ }
+ 
+@@ -94,12 +106,14 @@ void GifArbiter::submitBuffer(GifPathId pathId, std::vector<uint8_t> &&data, boo
+     std::lock_guard<std::mutex> lock(m_mutex);
+     pkt.path3Image = (pathId == GifPathId::Path3) && trackPath3Packet(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
+     m_queue.push_back(std::move(pkt));
++    g_queued.fetch_add(1, std::memory_order_release);
+ }
+ 
+ void GifArbiter::reset()
+ {
+     std::lock_guard<std::recursive_mutex> serial(m_drainMutex);
+     std::lock_guard<std::mutex> lock(m_mutex);
++    g_queued.fetch_sub(m_queue.size(), std::memory_order_release);
+     m_queue.clear();
+     m_path3Input = {};
+ }
+@@ -123,7 +137,7 @@ void GifArbiter::submitAndDrain(GifPathId pathId, const uint8_t *data, uint32_t
+     // patch 77: one drainer at a time. The in-place path runs the callback outside the queue lock but inside this one, so a
+     // packet submitted by the VU1 thread while the GS worker drains (or the reverse) cannot interleave its callback.
+     std::lock_guard<std::recursive_mutex> serial(m_drainMutex);
+-    if (!empty())
++    if (g_queued.load(std::memory_order_acquire) != 0u && !empty())
+     {
+         submit(pathId, data, sizeBytes, path2DirectHl);
+         drain();
+@@ -135,7 +149,8 @@ void GifArbiter::submitAndDrain(GifPathId pathId, const uint8_t *data, uint32_t
+         trackPath3Packet(data, sizeBytes); // the PATH3 tag cursor follows every packet
+     }
+     m_processFn(pathId, data, sizeBytes);
+-    drain(); // packets the callback submitted meanwhile
++    if (g_queued.load(std::memory_order_acquire) != 0u)
++        drain(); // packets the callback submitted meanwhile
+ }
+ 
+ void GifArbiter::drain()
+@@ -151,6 +166,7 @@ void GifArbiter::drain()
+             if (m_queue.empty())
+                 break;
+             batch.swap(m_queue);
++            g_queued.fetch_sub(batch.size(), std::memory_order_release);
+         }
+         const size_t count = batch.size();
+         // GOW-Port: la excepción DIRECTHL/IMAGE no es un orden débil estricto y no puede

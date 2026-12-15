@@ -1,0 +1,575 @@
+God of War II on this runtime. From DaniSBR1/PS2Recomp, branch godofwar2 (GPL-3.0): b14b951 (ioman reads the disc), 5b1a25a
+(crt0 gets argc/argv; hangs God of War, so this patch is only for build/gow2-pc) and 9ccffe1 without its EE Count part
+(patch 11 has it): God of War II's LIBSD.IRX and module names with ;1. Ours: gow_integracion.cpp with God of War II's
+frame and pad functions, and without God of War's widescreen writes.
+
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+index b55641f..1b83f57 100644
+--- a/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
++++ b/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+@@ -158,6 +158,8 @@ namespace ps2x::iop::detail
+ 
+     class IopCdvd::Impl
+     {
++        friend class IopCdvd; // GoW2-Port: findDiscFile/readDiscFile use the disc helpers below
++
+     public:
+         struct Callback
+         {
+@@ -798,4 +800,43 @@ namespace ps2x::iop::detail
+     {
+         return m_impl->takeCompletionCallback();
+     }
++
++    std::optional<IopCdvd::DiscFileInfo> IopCdvd::findDiscFile(const std::string &guestPath)
++    {
++        if (DiscSource *source = m_impl->discSource())
++        {
++            const std::optional<DiscSource::File> found = source->findFile(guestPath);
++            if (!found || found->directory)
++                return std::nullopt;
++            return DiscFileInfo{found->lsn, found->size};
++        }
++        const auto *node = m_impl->findVirtualIsoNode(guestPath);
++        if (!node || node->directory)
++            return std::nullopt;
++        return DiscFileInfo{node->lsn, node->size};
++    }
++
++    uint32_t IopCdvd::readDiscFile(uint32_t lsn, uint32_t fileSize, uint32_t offset, uint32_t size, uint8_t *destination)
++    {
++        if (offset >= fileSize || size == 0u || destination == nullptr)
++            return 0u;
++        size = std::min(size, fileSize - offset);
++        const uint32_t firstSector = offset / kSectorSize;
++        const uint32_t lastSector = (offset + size - 1u) / kSectorSize;
++        const uint32_t count = lastSector - firstSector + 1u;
++        std::vector<uint8_t> sectors(static_cast<size_t>(count) * kSectorSize, 0u);
++        bool read = false;
++        if (DiscSource *source = m_impl->discSource())
++            read = source->readSectors(lsn + firstSector, count, sectors.data());
++        else if (m_impl->buildVirtualIso())
++        {
++            read = true;
++            for (uint32_t i = 0u; i < count && read; ++i)
++                read = m_impl->readVirtualSector(lsn + firstSector + i, sectors.data() + static_cast<size_t>(i) * kSectorSize);
++        }
++        if (!read)
++            return 0u;
++        std::memcpy(destination, sectors.data() + (offset - firstSector * kSectorSize), size);
++        return size;
++    }
+ }
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.h b/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.h
+index 2ca6048..1ac3cd5 100644
+--- a/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.h
++++ b/PS2Recomp/ps2xIOP/src/emulator/imports/iop_cdvd.h
+@@ -3,6 +3,7 @@
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
++#include <string>
+ 
+ namespace ps2x::iop
+ {
+@@ -36,6 +37,16 @@ namespace ps2x::iop::detail
+         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu);
+         [[nodiscard]] std::optional<CompletionCallback> takeCompletionCallback() noexcept;
+ 
++        // GoW2-Port: file access to the disc for ioman's cdrom device (open/read/lseek of "cdrom0:\NAME;1").
++        struct DiscFileInfo
++        {
++            uint32_t lsn = 0u;
++            uint32_t size = 0u;
++        };
++        [[nodiscard]] std::optional<DiscFileInfo> findDiscFile(const std::string &guestPath);
++        // Reads size bytes at offset of the file that starts at lsn; returns the bytes read (clamped to fileSize).
++        [[nodiscard]] uint32_t readDiscFile(uint32_t lsn, uint32_t fileSize, uint32_t offset, uint32_t size, uint8_t *destination);
++
+     private:
+         class Impl;
+         std::unique_ptr<Impl> m_impl;
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.cpp b/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.cpp
+index 3eb4119..c344eea 100644
+--- a/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.cpp
++++ b/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.cpp
+@@ -1,21 +1,58 @@
+ #include "iop_ioman.h"
+ 
++#include "iop_cdvd.h"
+ #include "../core/iop_cpu.h"
+ #include "../core/iop_memory.h"
+ #include "../services/iop_rpc.h"
+ 
+ #include <algorithm>
++#include <cctype>
+ 
+ namespace ps2x::iop::detail
+ {
+-    IopIoman::IopIoman(IopMemory &memory) noexcept
+-        : m_memory(memory)
++    namespace
++    {
++        // ioman returns negative errno values
++        constexpr uint32_t kErrNoEnt = static_cast<uint32_t>(-2);
++        constexpr uint32_t kErrBadF = static_cast<uint32_t>(-9);
++        constexpr uint32_t kErrMFile = static_cast<uint32_t>(-24);
++        constexpr uint32_t kErrInval = static_cast<uint32_t>(-22);
++        constexpr uint32_t kErrRoFs = static_cast<uint32_t>(-30);
++        constexpr size_t kMaxFiles = 32u;
++        constexpr uint32_t kFirstFd = 3u; // keep 0-2 free, as for the console descriptors
++
++        // "cdrom0:\GODOFWAR.TOC;1", "cdrom:file" ... -> true for the cdrom device
++        bool isCdromPath(const std::string &path)
++        {
++            const size_t colon = path.find(':');
++            if (colon == std::string::npos)
++                return false;
++            std::string device = path.substr(0, colon);
++            while (!device.empty() && std::isdigit(static_cast<unsigned char>(device.back())))
++                device.pop_back();
++            std::transform(device.begin(), device.end(), device.begin(),
++                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++            return device == "cdrom";
++        }
++    }
++
++    IopIoman::IopIoman(IopMemory &memory, IopCdvd &cdvd) noexcept
++        : m_memory(memory),
++          m_cdvd(cdvd)
+     {
+     }
+ 
+     void IopIoman::reset()
+     {
+         m_devices.clear();
++        m_files.clear();
++    }
++
++    IopIoman::OpenFile *IopIoman::file(uint32_t fd)
++    {
++        if (fd < kFirstFd || fd - kFirstFd >= m_files.size() || !m_files[fd - kFirstFd].used)
++            return nullptr;
++        return &m_files[fd - kFirstFd];
+     }
+ 
+     bool IopIoman::dispatchImport(uint16_t ordinal, IopCpuState &cpu, IopGuestExecutor &executor)
+@@ -29,6 +66,103 @@ namespace ps2x::iop::detail
+ 
+         switch (ordinal)
+         {
++        // GoW2-Port: open/close/read/lseek for the cdrom device. God of War II's smpd opens
++        // "cdrom0:\GODOFWAR.TOC" through ioman; unhandled, every call returned 0 and it loaded an empty table.
++        case 4: // open(name, flags, mode)
++        {
++            const std::string path = m_memory.readString(a0, 1024u);
++            if (!isCdromPath(path))
++            {
++                setV0(kErrNoEnt); // no host or other devices on a console
++                return true;
++            }
++            if ((cpu.gpr[5] & 2u) != 0u) // O_WRONLY / O_RDWR: the disc is read-only
++            {
++                setV0(kErrRoFs);
++                return true;
++            }
++            const auto found = m_cdvd.findDiscFile(path);
++            if (!found)
++            {
++                setV0(kErrNoEnt);
++                return true;
++            }
++            auto slot = std::find_if(m_files.begin(), m_files.end(), [](const OpenFile &f) { return !f.used; });
++            if (slot == m_files.end())
++            {
++                if (m_files.size() >= kMaxFiles)
++                {
++                    setV0(kErrMFile);
++                    return true;
++                }
++                slot = m_files.insert(m_files.end(), OpenFile{});
++            }
++            *slot = OpenFile{true, found->lsn, found->size, 0u};
++            setV0(kFirstFd + static_cast<uint32_t>(slot - m_files.begin()));
++            return true;
++        }
++        case 5: // close(fd)
++        {
++            OpenFile *f = file(a0);
++            if (!f)
++            {
++                setV0(kErrBadF);
++                return true;
++            }
++            *f = OpenFile{};
++            setV0(0u);
++            return true;
++        }
++        case 6: // read(fd, buffer, size)
++        {
++            OpenFile *f = file(a0);
++            const uint32_t buffer = cpu.gpr[5];
++            const uint32_t size = cpu.gpr[6];
++            if (!f)
++            {
++                setV0(kErrBadF);
++                return true;
++            }
++            if (size == 0u || f->position >= f->size)
++            {
++                setV0(0u);
++                return true;
++            }
++            std::vector<uint8_t> bytes(std::min(size, f->size - f->position));
++            const uint32_t read = m_cdvd.readDiscFile(f->lsn, f->size, f->position, static_cast<uint32_t>(bytes.size()), bytes.data());
++            if (read != 0u && !m_memory.writeRam(buffer, bytes.data(), read))
++            {
++                setV0(kErrInval);
++                return true;
++            }
++            f->position += read;
++            setV0(read);
++            return true;
++        }
++        case 7: // write(fd, buffer, size)
++            setV0(file(a0) ? kErrRoFs : kErrBadF);
++            return true;
++        case 8: // lseek(fd, offset, whence): SEEK_SET 0, SEEK_CUR 1, SEEK_END 2
++        {
++            OpenFile *f = file(a0);
++            if (!f)
++            {
++                setV0(kErrBadF);
++                return true;
++            }
++            const int64_t offset = static_cast<int32_t>(cpu.gpr[5]);
++            const uint32_t whence = cpu.gpr[6];
++            const int64_t base = whence == 0u ? 0 : whence == 1u ? f->position : whence == 2u ? f->size : -1;
++            const int64_t target = base + offset;
++            if (base < 0 || target < 0 || target > 0x7FFFFFFF)
++            {
++                setV0(kErrInval);
++                return true;
++            }
++            f->position = static_cast<uint32_t>(target);
++            setV0(f->position);
++            return true;
++        }
+         case 20: // AddDrv
+         {
+             if (a0 == 0u || m_devices.size() >= kMaxDevices)
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.h b/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.h
+index 182f786..22c260f 100644
+--- a/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.h
++++ b/PS2Recomp/ps2xIOP/src/emulator/imports/iop_ioman.h
+@@ -7,13 +7,14 @@
+ namespace ps2x::iop::detail
+ {
+     struct IopCpuState;
++    class IopCdvd;
+     class IopGuestExecutor;
+     class IopMemory;
+ 
+     class IopIoman
+     {
+     public:
+-        explicit IopIoman(IopMemory &memory) noexcept;
++        IopIoman(IopMemory &memory, IopCdvd &cdvd) noexcept;
+ 
+         void reset();
+         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu, IopGuestExecutor &executor);
+@@ -26,7 +27,20 @@ namespace ps2x::iop::detail
+             std::string name;
+         };
+ 
++        // GoW2-Port: files opened on the cdrom device (read-only, served from the disc through IopCdvd)
++        struct OpenFile
++        {
++            bool used = false;
++            uint32_t lsn = 0u;
++            uint32_t size = 0u;
++            uint32_t position = 0u;
++        };
++
++        OpenFile *file(uint32_t fd);
++
+         IopMemory &m_memory;
++        IopCdvd &m_cdvd;
+         std::vector<Device> m_devices;
++        std::vector<OpenFile> m_files;
+     };
+ }
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp b/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp
+index e6dc980..ec3f3ba 100644
+--- a/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -124,7 +124,7 @@ namespace ps2x::iop::detail
+               heaplib(memory),
+               intrman(memory),
+               timrman(),
+-              ioman(memory),
++              ioman(memory, cdvd),
+               cpuCore(memory),
+               imports(memory),
+               loadcore(memory, imports)
+@@ -871,6 +871,13 @@ namespace ps2x::iop::detail
+             module.path = std::move(path);
+             const size_t slash = module.path.find_last_of("/\\:");
+             module.name = slash == std::string::npos ? module.path : module.path.substr(slash + 1u);
++            // GoW2-Port: drop the ISO 9660 version ("LIBSD.IRX;1" -> "LIBSD.IRX"). God of War II loads its modules as
++            // "cdrom0:\NAME.IRX;1", so the native override identifiers ("libsd_irx") never matched.
++            if (const size_t semicolon = module.name.rfind(';'); semicolon != std::string::npos &&
++                semicolon + 1u < module.name.size() &&
++                std::all_of(module.name.begin() + static_cast<std::ptrdiff_t>(semicolon + 1u), module.name.end(),
++                            [](unsigned char c) { return std::isdigit(c) != 0; }))
++                module.name.resize(semicolon);
+             module.base = loaded.base;
+             module.size = loaded.size;
+             module.entry = loaded.entry;
+@@ -959,7 +966,8 @@ namespace ps2x::iop::detail
+                 size_t overrideCount = 0;
+                 const IopNativeOverride *overrides = iopNativeOverrides(overrideCount);
+                 for (size_t i = 0; i < overrideCount; ++i)
+-                    if (ident == overrides[i].module && overrides[i].offset < module.textSize)
++                    if (ident == overrides[i].module && overrides[i].offset < module.textSize &&
++                        (overrides[i].textSize == 0u || overrides[i].textSize == module.textSize))
+                         nativeOverrides[lo + overrides[i].offset] = &overrides[i];
+             }
+             size_t count = 0;
+diff --git a/PS2Recomp/ps2xIOP/src/native/iop_native.h b/PS2Recomp/ps2xIOP/src/native/iop_native.h
+index c342416..cfe3545 100644
+--- a/PS2Recomp/ps2xIOP/src/native/iop_native.h
++++ b/PS2Recomp/ps2xIOP/src/native/iop_native.h
+@@ -47,6 +47,9 @@ namespace ps2x::iop::detail
+         uint32_t offset;    // from the module base
+         const char *name;
+         void (*handler)(IopNativeCall &call);
++        // GoW2-Port: text size of the module build the offset belongs to (0 = any). God of War and God of War II ship
++        // different LIBSD.IRX builds under the same name, so their function offsets differ.
++        uint32_t textSize = 0u;
+     };
+ 
+     // src/native/iop_native_overrides.cpp
+diff --git a/PS2Recomp/ps2xIOP/src/native/iop_native_overrides.cpp b/PS2Recomp/ps2xIOP/src/native/iop_native_overrides.cpp
+index 8200795..192efb6 100644
+--- a/PS2Recomp/ps2xIOP/src/native/iop_native_overrides.cpp
++++ b/PS2Recomp/ps2xIOP/src/native/iop_native_overrides.cpp
+@@ -141,6 +141,9 @@ namespace ps2x::iop::detail
+         LibsdState g_libsd;
+ 
+         constexpr uint64_t kTransferCompletionCycles = 512u; // the completion handler runs shortly after the call
++        // GoW2-Port: LIBSD.IRX builds, by text size (IopNativeOverride::textSize)
++        constexpr uint32_t kLibsdGow1 = 0x4840u; // God of War
++        constexpr uint32_t kLibsdGow2 = 0x4bb0u; // God of War II
+ 
+         // 0x1560: SPU2 bus setup, called by the module start: SSBUS delay/address registers (0x1F801014/1404/140C/
+         // 1414) and the SPU2 DMA enable bits in DPCR/DPCR2. No bus, DMA controller or SPU2 exists behind them.
+@@ -326,22 +329,41 @@ namespace ps2x::iop::detail
+             {"sio2man_irx", 0x0014u, "sio2man ctrl_get", &sio2CtrlGet},
+             {"sio2d_irx", 0x0978u, "sio2d probe_pad", &sio2dProbePad},
+             {"sio2d_irx", 0x0a1cu, "sio2d probe_card", &sio2dProbeCard},
+-            {"libsd_irx", 0x1560u, "libsd bus setup", &sdBusSetup},
+-            {"libsd_irx", 0x456cu, "sceSdInit", &sdInit},
+-            {"libsd_irx", 0x3670u, "sceSdSetParam", &sdSetParam},
+-            {"libsd_irx", 0x36ccu, "sceSdGetParam", &sdGetParam},
+-            {"libsd_irx", 0x372cu, "sceSdSetSwitch", &sdSetSwitch},
+-            {"libsd_irx", 0x3764u, "sceSdGetSwitch", &sdGetSwitch},
+-            {"libsd_irx", 0x379cu, "sceSdSetAddr", &sdSetAddr},
+-            {"libsd_irx", 0x3800u, "sceSdGetAddr", &sdGetAddr},
+-            {"libsd_irx", 0x3cbcu, "sceSdSetCoreAttr", &sdSetCoreAttr},
+-            {"libsd_irx", 0x18a0u, "sceSdVoiceTrans", &sdVoiceTrans},
+-            {"libsd_irx", 0x1c30u, "sceSdBlockTrans", &sdBlockTrans},
+-            {"libsd_irx", 0x1af0u, "sceSdVoiceTransStatus", &sdVoiceTransStatus},
+-            {"libsd_irx", 0x1e4cu, "sceSdBlockTransStatus", &sdBlockTransStatus},
+-            {"libsd_irx", 0x0c3cu, "sceSdSetEffectAttr", &sdSetEffectAttr},
+-            {"libsd_irx", 0x3e3cu, "sceSdSetTransIntrHandler", &sdSetTransIntrHandler},
+-            {"libsd_irx", 0x0984u, "sceSdSetEffectWorkArea", &sdSetEffectWorkArea},
++            // God of War's LIBSD.IRX (text 0x4840)
++            {"libsd_irx", 0x1560u, "libsd bus setup", &sdBusSetup, kLibsdGow1},
++            {"libsd_irx", 0x456cu, "sceSdInit", &sdInit, kLibsdGow1},
++            {"libsd_irx", 0x3670u, "sceSdSetParam", &sdSetParam, kLibsdGow1},
++            {"libsd_irx", 0x36ccu, "sceSdGetParam", &sdGetParam, kLibsdGow1},
++            {"libsd_irx", 0x372cu, "sceSdSetSwitch", &sdSetSwitch, kLibsdGow1},
++            {"libsd_irx", 0x3764u, "sceSdGetSwitch", &sdGetSwitch, kLibsdGow1},
++            {"libsd_irx", 0x379cu, "sceSdSetAddr", &sdSetAddr, kLibsdGow1},
++            {"libsd_irx", 0x3800u, "sceSdGetAddr", &sdGetAddr, kLibsdGow1},
++            {"libsd_irx", 0x3cbcu, "sceSdSetCoreAttr", &sdSetCoreAttr, kLibsdGow1},
++            {"libsd_irx", 0x18a0u, "sceSdVoiceTrans", &sdVoiceTrans, kLibsdGow1},
++            {"libsd_irx", 0x1c30u, "sceSdBlockTrans", &sdBlockTrans, kLibsdGow1},
++            {"libsd_irx", 0x1af0u, "sceSdVoiceTransStatus", &sdVoiceTransStatus, kLibsdGow1},
++            {"libsd_irx", 0x1e4cu, "sceSdBlockTransStatus", &sdBlockTransStatus, kLibsdGow1},
++            {"libsd_irx", 0x0c3cu, "sceSdSetEffectAttr", &sdSetEffectAttr, kLibsdGow1},
++            {"libsd_irx", 0x3e3cu, "sceSdSetTransIntrHandler", &sdSetTransIntrHandler, kLibsdGow1},
++            {"libsd_irx", 0x0984u, "sceSdSetEffectWorkArea", &sdSetEffectWorkArea, kLibsdGow1},
++            // GoW2-Port: God of War II's LIBSD.IRX (text 0x4bb0): offsets from its export table; the bus setup (not
++            // exported) is the only match of God of War's 0x1560 instruction pattern
++            {"libsd_irx", 0x1550u, "libsd bus setup", &sdBusSetup, kLibsdGow2},
++            {"libsd_irx", 0x48e4u, "sceSdInit", &sdInit, kLibsdGow2},
++            {"libsd_irx", 0x39a0u, "sceSdSetParam", &sdSetParam, kLibsdGow2},
++            {"libsd_irx", 0x39fcu, "sceSdGetParam", &sdGetParam, kLibsdGow2},
++            {"libsd_irx", 0x3a5cu, "sceSdSetSwitch", &sdSetSwitch, kLibsdGow2},
++            {"libsd_irx", 0x3a94u, "sceSdGetSwitch", &sdGetSwitch, kLibsdGow2},
++            {"libsd_irx", 0x3accu, "sceSdSetAddr", &sdSetAddr, kLibsdGow2},
++            {"libsd_irx", 0x3b30u, "sceSdGetAddr", &sdGetAddr, kLibsdGow2},
++            {"libsd_irx", 0x3fecu, "sceSdSetCoreAttr", &sdSetCoreAttr, kLibsdGow2},
++            {"libsd_irx", 0x1890u, "sceSdVoiceTrans", &sdVoiceTrans, kLibsdGow2},
++            {"libsd_irx", 0x1c70u, "sceSdBlockTrans", &sdBlockTrans, kLibsdGow2},
++            {"libsd_irx", 0x1b10u, "sceSdVoiceTransStatus", &sdVoiceTransStatus, kLibsdGow2},
++            {"libsd_irx", 0x2024u, "sceSdBlockTransStatus", &sdBlockTransStatus, kLibsdGow2},
++            {"libsd_irx", 0x0c2cu, "sceSdSetEffectAttr", &sdSetEffectAttr, kLibsdGow2},
++            {"libsd_irx", 0x416cu, "sceSdSetTransIntrHandler", &sdSetTransIntrHandler, kLibsdGow2},
++            {"libsd_irx", 0x097cu, "sceSdSetEffectWorkArea", &sdSetEffectWorkArea, kLibsdGow2},
+         };
+     }
+ 
+diff --git a/PS2Recomp/ps2xRuntime/include/runtime/ps2_perf.h b/PS2Recomp/ps2xRuntime/include/runtime/ps2_perf.h
+index 46676a8..1ff4d1a 100644
+--- a/PS2Recomp/ps2xRuntime/include/runtime/ps2_perf.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/ps2_perf.h
+@@ -120,6 +120,8 @@ namespace ps2_perf
+                      frames && maxDelta > 0.0 ? minDelta : 0.0, maxDelta);
+         windowStart = now; frames = 0; gameSeconds = 0.0; minDelta = 1e9; maxDelta = 0.0;
+     }
++    // Called by God of War II's override; here GOW_PERF_FRAME_PC and gow_integracion.cpp name the frame function.
++    inline void setGameFramePc(uint32_t) {}
+     inline void guestEntry(uint32_t pc, const uint8_t *rdram = nullptr)
+     {
+         static const bool frames = countFrames(), speed = deltaDiag();
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp b/PS2Recomp/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+index 4a4aafd..08b7749 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+@@ -468,6 +468,32 @@ namespace ps2_syscalls
+         setReturnS32(ctx, 0);
+     }
+ 
++    // GOW-Port: crt0's argument block ($a3 of SetupThread), as the ps2sdk declares it: int argc; char *argv[16];
++    // char payload[256]. crt0 passes argc and argv to main straight from it. The kernel fills it with the boot
++    // arguments; booted from the disc, that is argc = 1 and argv[0] = "cdrom0:\<ELF>;1" (SYSTEM.CNF BOOT2). Left
++    // untouched, main saw argc = 0 and God of War II built empty IOP module paths.
++    static void writeBootArguments(uint8_t *rdram, uint32_t args)
++    {
++        constexpr uint32_t kArgvOffset = 4u, kPayloadOffset = kArgvOffset + 16u * 4u, kPayloadSize = 256u;
++        std::string name = PS2Runtime::getIoPaths().elfPath.filename().string();
++        if (name.empty())
++            return;
++        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c)
++                       { return static_cast<char>(std::toupper(c)); });
++        const std::string arg0 = "cdrom0:\\" + name + ";1";
++        if (arg0.size() + 1u > kPayloadSize)
++            return;
++        for (uint32_t i = 0; i < arg0.size() + 1u; ++i)
++        {
++            if (uint8_t *p = getMemPtr(rdram, args + kPayloadOffset + i))
++                *p = static_cast<uint8_t>(i < arg0.size() ? arg0[i] : '\0');
++        }
++        writeGuestKernelWord(rdram, args, 1u);
++        writeGuestKernelWord(rdram, args + kArgvOffset, args + kPayloadOffset);
++        writeGuestKernelWord(rdram, args + kArgvOffset + 4u, 0u);
++        std::cout << "[SetupThread] argc=1 argv[0]=" << arg0 << std::endl;
++    }
++
+     // 0x3C SetupThread
+     // args: $a0 = gp, $a1 = stack, $a2 = stack_size, $a3 = args, $t0 = root_func
+     void SetupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -475,10 +501,16 @@ namespace ps2_syscalls
+         const uint32_t gp = getRegU32(ctx, 4);
+         const uint32_t stack = getRegU32(ctx, 5);
+         const int32_t stackSizeSigned = static_cast<int32_t>(getRegU32(ctx, 6));
++        const uint32_t args = getRegU32(ctx, 7);
+         const uint32_t currentSp = getRegU32(ctx, 29);
+         EeScheduler &scheduler = runtime->eeScheduler();
+         scheduler.bindMainContextForSyscall(*ctx, rdram);
+ 
++        if (args != 0u)
++        {
++            writeBootArguments(rdram, args);
++        }
++
+         if (gp != 0u)
+         {
+             setRegU32(ctx, 28, gp);
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gow_integracion.cpp b/PS2Recomp/ps2xRuntime/src/lib/gow_integracion.cpp
+index 749ccc4..f113974 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/gow_integracion.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gow_integracion.cpp
+@@ -139,7 +139,7 @@ namespace
+ 
+     // GOW-Port: cuadros del juego por segundo (TOBIICHI_FPS_GOSTER=1): entradas a la función del cuadro, 0x1837B8 (la de
+     // GOW_PERF_FRAME_PC). Las reanudaciones tras un checkpoint (ctx->pc distinto de la entrada) no cuentan.
+-    constexpr uint32_t kFuncionCuadro = 0x001837B8u;
++    constexpr uint32_t kFuncionCuadro = 0x0014E380u; // God of War II: sends each frame to the GS
+     PS2Runtime::RecompiledFunction g_funcionCuadro = nullptr;
+     std::atomic<uint64_t> g_cuadrosJuego{0};
+     bool g_frameDiagnostics = false;
+@@ -228,7 +228,7 @@ namespace
+         DrawRectangle(px - tam / 3, py - tam / 4, ancho + tam * 2 / 3, tam + tam / 2, Color{0, 0, 0, 150});
+         DrawText(texto, px, py, tam, fpsJuego >= 55 ? Color{120, 230, 120, 255} : fpsJuego >= 28 ? Color{240, 210, 90, 255} : Color{240, 100, 90, 255});
+     }
+-    constexpr uint32_t kGowPad2Read = 0x0027B9F0u;
++    constexpr uint32_t kGowPad2Read = 0x002B7AE0u; // God of War II: scePad2Read
+     PS2Runtime::RecompiledFunction g_gowPad2Read = nullptr;
+ 
+     void tobiichiPad2Read(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -277,9 +277,13 @@ float gowAspectoPanoramico()
+ 
+ namespace
+ {
++    // God of War II: these are God of War's addresses, written every VBlank whatever the game. Its own override
++    // (gow2Pad2Read) sets the widescreen flag and aspects.
++    constexpr bool kGow1Panorama = false;
++
+     void gowPanoramicoVBlank(uint8_t *rdram)
+     {
+-        if (!rdram)
++        if (!rdram || !kGow1Panorama)
+             return;
+         const auto read32 = [rdram](uint32_t address)
+         {
+@@ -350,7 +354,7 @@ namespace
+     void reaplicarPanoramico(uint8_t *rdram)
+     {
+         const float target = gowAspectoPanoramico();
+-        if (target <= 0.0f || !rdram)
++        if (target <= 0.0f || !rdram || !kGow1Panorama)
+             return;
+         uint32_t video = 0u;
+         std::memcpy(&video, rdram + 0x29C838u, sizeof(video));
+diff --git a/tools/iop/iopn_gen.py b/tools/iop/iopn_gen.py
+--- a/tools/iop/iopn_gen.py
++++ b/tools/iop/iopn_gen.py
+@@ -251,7 +251,10 @@
+         def go(addr):
+             """transfer to addr (cpu.pc already holds it)"""
+             if clo <= addr < chi:
+-                return f'goto L{(addr - base) // 4:x};'
++                # God of War II: a delay slot reached directly only has its D label (two branch words in a row, data
++                # inside .text, in LIBSD and 989NOMID); God of War's modules never did. From GoW2-nativo-PS2.
++                j = (addr - base) // 4
++                return f'goto {"D" if is_delay(j) else "L"}{j:x};'
+             return 'return n;'
+ 
+         def is_delay(i):
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_host_present.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_host_present.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_host_present.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_host_present.cpp
+@@ -476,12 +476,17 @@
+     // GOW-Port: GOW_HOST_SHOT=<n>: at host frame n write the window's back buffer (what is about to be shown) to
+     // host_shot.png in the working directory, plus the frame / window sizes, to check presentation without a desktop grab.
+     static const long hostShotAt = [] { const char *v = std::getenv("GOW_HOST_SHOT"); return v ? std::atol(v) : -1L; }();
++    // GOW_HOST_SHOT_EVERY=<k>: from frame n on, one picture every k frames, host_shot_<frame>.png, 200 at most
++    static const long hostShotEvery = [] { const char *v = std::getenv("GOW_HOST_SHOT_EVERY"); return v ? std::atol(v) : 0L; }();
+     static long hostFrame = 0;
+-    if (hostShotAt >= 0 && hostFrame++ == hostShotAt)
++    const long shotFrame = hostShotAt >= 0 ? hostFrame++ : -1;
++    const bool shotSeries = hostShotEvery > 0 && shotFrame >= hostShotAt && shotFrame < hostShotAt + 200 * hostShotEvery &&
++                            (shotFrame - hostShotAt) % hostShotEvery == 0;
++    if (hostShotAt >= 0 && (shotFrame == hostShotAt || shotSeries))
+     {
+         rlDrawRenderBatchActive();
+         Image screen = LoadImageFromScreen();
+-        ExportImage(screen, "host_shot.png");
++        ExportImage(screen, hostShotEvery > 0 ? TextFormat("host_shot_%ld.png", shotFrame) : "host_shot.png");
+         UnloadImage(screen);
+         std::fprintf(stderr, "[gs-present] host_shot frame=%ux%u tex=%u window=%dx%d shared=%d scaler=%d\n", selected.width, selected.height,
+                      selected.texture.id, GetScreenWidth(), GetScreenHeight(), selected.shared ? 1 : 0, scaler ? 1 : 0);

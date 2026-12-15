@@ -1,0 +1,13 @@
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gow_trucos.cpp b/PS2Recomp/ps2xRuntime/src/lib/gow_trucos.cpp
+index 2001529..31411ab 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/gow_trucos.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gow_trucos.cpp
+@@ -1062,7 +1062,7 @@ void gowTrucosMenuEntrada(bool escCierraJuego)
+     static double openAt=[] {const char *v=std::getenv("TOBIICHI_TRUCOS_ABRIR_EN");return v?std::atof(v):-1.;}();
+     if(!g_menuAbierto.load()) {
+         if(openAt>=0 && GetTime()>=openAt) {openAt=-1;const char *p=std::getenv("TOBIICHI_MENU_PESTANA");abrir(p?std::clamp(std::atoi(p),0,kNumPestanas-1):-1);}
+-        else if(f1||openChord) abrir(-1);
++        else if(f1||(openChord&&std::getenv("GOW_NX_MENU"))) abrir(-1); // Switch port (menu-chord-off.patch): the PC's settings panel opens with - and + only when GOW_NX_MENU is set
+         else if(IsKeyPressed(KEY_F2)) abrir(PTrucos);
+         return;
+     }

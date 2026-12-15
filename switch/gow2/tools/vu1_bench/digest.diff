@@ -1,0 +1,24 @@
+--- a/src/lib/vu/ps2_vu1_tasks.inl	2026-12-14 09:55:32.486777400 -0300
++++ b/src/lib/vu/ps2_vu1_tasks.inl	2026-12-14 21:34:44.488396100 -0300
+@@ -175,17 +175,17 @@
+         const auto expected = exact ? record.exactHash : record.nativeHash;
+         uint64_t ns = 0, blocks = 0, firstNs = 0;
+         std::vector<uint64_t> warm;
+-        bool match = true;
++        bool match = true; uint64_t lastDigest = 0;
+         for (unsigned rep = 0; rep <= repetitions; ++rep) {
+-            match &= taskDigest(vu, &record, exact, ns, blocks) == expected;
++            const uint64_t dg = taskDigest(vu, &record, exact, ns, blocks); lastDigest = dg; match &= dg == expected;
+             if (rep) warm.push_back(ns); else firstNs = ns;
+         }
+         differences += !match;
+         backendDifferences += record.nativeHash != record.exactHash;
+         std::sort(warm.begin(), warm.end());
+-        std::printf("[gow-vu1-replay] record=%u pc=%u code_hash=%016llx match=%u native_blocks=%llu first_us=%.3f warm_median_us=%.3f\n",
++        std::printf("[gow-vu1-replay] record=%u pc=%u code_hash=%016llx match=%u native_blocks=%llu first_us=%.3f digest=%016llx warm_median_us=%.3f\n",
+             ++index, record.input.pc, (unsigned long long)record.codeHash, unsigned(match),
+-            (unsigned long long)blocks, firstNs / 1e3, warm[warm.size() / 2] / 1e3);
++            (unsigned long long)blocks, firstNs / 1e3, (unsigned long long)lastDigest, warm[warm.size() / 2] / 1e3);
+     }
+     std::printf("[gow-vu1-replay] records=%u mismatches=%u baseline_backend_differences=%u\n", index, differences, backendDifferences);
+     return differences ? 1 : 0;

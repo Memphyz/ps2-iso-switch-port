@@ -1,0 +1,24 @@
+--- a/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
+@@ -257,6 +257,10 @@
+ #if defined(__clang__)
+ #define VU1N_MUSTTAIL [[clang::musttail]]
+ #define VU1N_CHAIN_DEFAULT true
++#elif defined(__GNUC__) && __GNUC__ >= 15
++// Switch port (switch/gow/patches): GCC has the guaranteed tail call since 15 (devkitA64 ships 16).
++#define VU1N_MUSTTAIL [[gnu::musttail]]
++#define VU1N_CHAIN_DEFAULT true
+ #else
+ #define VU1N_MUSTTAIL
+ #define VU1N_CHAIN_DEFAULT false
+--- a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
++++ b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
+@@ -83,7 +83,7 @@
+ 
+ // gow-native-pc (patch 88): chain()'s bound on the number of native blocks in one chain, shared with the x64 JIT's
+ // inlined edge (VU1NativeEdgeOffsets::maxDepth) so both stop at the same depth.
+-#if defined(__clang__)
++#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 15) // Switch port: GCC's musttail too
+ constexpr uint32_t kNativeMaxDepth = 4096u;
+ #else
+ constexpr uint32_t kNativeMaxDepth = 64u;

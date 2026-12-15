@@ -1,0 +1,221 @@
+God of War II: the level warp (GOW_WARP), to reach every zone without playing.
+
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gow_integracion.cpp b/PS2Recomp/ps2xRuntime/src/lib/gow_integracion.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/gow_integracion.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gow_integracion.cpp
+@@ -22,6 +22,7 @@
+ #include "runtime/ps2_perf.h"
+ #include "runtime/gow_ajustes_vivo.h"
+ #include "runtime/gow_mod_patches.h"
++#include "gow2_warp.h"
+ #include <chrono>
+ 
+ #include <algorithm>
+@@ -238,6 +239,7 @@
+         // Los overrides de Waffle escriben el aspecto 16/9 en cada lectura del mando; con TOBIICHI_PANORAMICO se
+         // vuelve a poner el elegido antes de que el juego lo use (si no, alterna entre los dos en cada cuadro).
+         reaplicarPanoramico(rdram);
++        gow2_warp::poll(rdram, ctx, runtime);
+         if (GPR_U32(ctx, 2) != 18u || buffer + 18u > PS2_RAM_SIZE)
+             return;
+         if (gowTrucosEntradaBloqueada())
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gow2_warp.h b/PS2Recomp/ps2xRuntime/src/lib/gow2_warp.h
+new file mode 100644
+--- /dev/null
++++ b/PS2Recomp/ps2xRuntime/src/lib/gow2_warp.h
+@@ -0,0 +1,195 @@
++#pragma once
++// GOW_WARP=<zone>[;<zone>...] for God of War II (debug/test): the game's own level warp, as gow_overrides.cpp does for
++// God of War. Called from the pad read (main loop, once per frame). Zones are the WAD names without ".WAD"
++// (GODOFWAR.TOC, e.g. PEGA10). GOW_WARP_DELAY=<s> (0.5): gameplay seconds before the first; GOW_WARP_STAY=<s> (60):
++// seconds in each, or ZONE@<s> for one. The next zone loads with the current one still in memory and two big ones do not
++// fit (the game then follows freed pointers), so go through a 2 MB arena: "CMBT11@4;ISLE20;CMBT11@4;PAL15". Logs [gow-warp] request|arrived|timeout|done.
++//
++// 0x1DB6B8 is LoadForWarp(name). Warp() (script builtin, 0x1D9E34) sets the request and, with the zone loaded, calls
++// 0x1DD038(0). The executor 0x1DD058 moves Kratos ("Jumping to warp point", 0x1DD180) and clears the slot and the
++// request. Found by comparing with God of War's 0x1AFAD0 / 0x1B25C8.
++#include "ps2_runtime.h"
++#include "ps2_runtime_macros.h"
++#include <cctype>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace gow2_warp
++{
++    constexpr uint32_t kSlot = 0x2D8484u, kLoaded = 0x2D8488u, kRequest = 0x2D848Cu, kDue = 0x2D84D8u;
++    constexpr uint32_t kZone = 0x2D849Cu, kState = 0x2D8EC0u;
++    constexpr uint32_t kLoadForWarp = 0x1DB6B8u, kMakeDue = 0x1DD038u, kZoneName = 0x1D2348u;
++
++    inline uint32_t load(const uint8_t *rdram, uint32_t address)
++    {
++        uint32_t value;
++        std::memcpy(&value, rdram + address, sizeof(value));
++        return value;
++    }
++
++    // Runs a guest function on a copy of the context to its return: a recompiled function hands control back early at
++    // an EE checkpoint (ctx->pc = where to resume), so the copy is dispatched again until it returns to ra = 0.
++    inline uint32_t call(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t entry, uint32_t a0)
++    {
++        R5900Context copy = *ctx;
++        SET_GPR_U32(&copy, 4, a0);
++        SET_GPR_U32(&copy, 29, (GPR_U32(ctx, 29) - 0x900u) & ~0xFu);
++        SET_GPR_U32(&copy, 31, 0u);
++        copy.pc = entry;
++        for (int steps = 0; copy.pc != 0u && steps < 100000 && !runtime->isStopRequested(); ++steps)
++            runtime->lookupFunction(copy.pc)(rdram, &copy, runtime);
++        return GPR_U32((&copy), 2);
++    }
++
++    inline std::string zoneName(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t zone = load(rdram, kZone) & 0x01FFFFFFu;
++        if (zone < 0x80000u)
++            return "?";
++        const uint32_t name = call(rdram, ctx, runtime, kZoneName, zone) & 0x01FFFFFFu;
++        if (name < 0x80000u)
++            return "?";
++        const char *text = reinterpret_cast<const char *>(rdram + name);
++        return std::string(text, strnlen(text, 32));
++    }
++
++    inline void warp(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        constexpr uint32_t one = 1u;
++        std::memcpy(rdram + kRequest, &one, sizeof(one));
++        if (load(rdram, kLoaded) != 0u)
++            call(rdram, ctx, runtime, kMakeDue, 0u);
++    }
++
++    // 0x185748 loads one WAD entry: size at +4, name at +8. Size 0 means "the resource of that name, already in memory";
++    // when it is missing, the group never opens and the game crashes when it closes it (0x185978 pops an empty stack).
++    inline PS2Runtime::RecompiledFunction g_loadEntry = nullptr;
++    inline void loadEntry(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t entry = GPR_U32(ctx, 4) & 0x01FFFFFFu;
++        if (load(rdram, entry + 4u) == 0u && call(rdram, ctx, runtime, 0x1871F8u, entry + 8u) == 0u)
++            std::fprintf(stderr, "[gow-warp] missing resource %.24s\n", reinterpret_cast<const char *>(rdram + entry + 8u));
++        g_loadEntry(rdram, ctx, runtime);
++    }
++
++    // The game's heaps: list at [0x2D7AA8], next at +0xC, name at +0x1C, circular free list from +4 (size in words, next).
++    inline void logHeaps(const uint8_t *rdram, const char *when)
++    {
++        uint32_t heap = load(rdram, 0x2D7AA8u) & 0x01FFFFFFu;
++        for (int n = 0; n < 24 && heap > 0x80000u; ++n, heap = load(rdram, heap + 0xCu) & 0x01FFFFFFu)
++        {
++            uint64_t total = 0, largest = 0;
++            uint32_t node = load(rdram, heap + 4u) & 0x01FFFFFFu;
++            for (int k = 0; k < 20000 && node != heap && node > 0x80000u; ++k, node = load(rdram, node + 4u) & 0x01FFFFFFu)
++            {
++                const uint64_t bytes = (load(rdram, node) & 0x03FFFFFFull) * 4u;
++                total += bytes;
++                largest = bytes > largest ? bytes : largest;
++            }
++            std::fprintf(stderr, "[gow-warp] heap %s %.15s at 0x%x: %u KB, free %u KB, largest %u KB\n", when,
++                         reinterpret_cast<const char *>(rdram + heap + 0x1Cu), heap,
++                         (load(rdram, heap + 0x18u) - load(rdram, heap + 0x14u)) >> 10, static_cast<uint32_t>(total >> 10),
++                         static_cast<uint32_t>(largest >> 10));
++        }
++    }
++
++    // 0x14B508 (heap, size, alignment): 0 when nothing fits
++    inline PS2Runtime::RecompiledFunction g_alloc = nullptr;
++    inline int g_allocLog = 0; // failures still to log, set again at each warp
++    inline void alloc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t heap = GPR_U32(ctx, 4) & 0x01FFFFFFu, size = GPR_U32(ctx, 5), ra = GPR_U32(ctx, 31);
++        g_alloc(rdram, ctx, runtime);
++        if (ctx->pc == ra && GPR_U32(ctx, 2) == 0u && g_allocLog > 0)
++        {
++            std::fprintf(stderr, "[gow-warp] alloc failed: %u bytes in %.15s ra=0x%x\n", size,
++                         reinterpret_cast<const char *>(rdram + heap + 0x1Cu), ra);
++            if (g_allocLog-- == 12)
++                logHeaps(rdram, "full");
++        }
++    }
++
++    inline void poll(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        static const std::vector<std::string> zones = [] {
++            std::vector<std::string> list;
++            const char *text = std::getenv("GOW_WARP");
++            std::istringstream stream(text ? text : "");
++            for (std::string item; std::getline(stream, item, ';');)
++                if (!item.empty())
++                    list.push_back(item);
++            return list;
++        }();
++        if (zones.empty())
++            return;
++        if (!g_loadEntry && (g_loadEntry = runtime->lookupFunction(0x185748u)))
++            runtime->replaceFunction(0x185748u, &loadEntry);
++        if (!g_alloc && (g_alloc = runtime->lookupFunction(0x14B508u)))
++            runtime->replaceFunction(0x14B508u, &alloc);
++        static const double delay = std::getenv("GOW_WARP_DELAY") ? std::atof(std::getenv("GOW_WARP_DELAY")) : 0.5;
++        static const double stay = std::getenv("GOW_WARP_STAY") ? std::atof(std::getenv("GOW_WARP_STAY")) : 60.0;
++        static const auto start = std::chrono::steady_clock::now();
++        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++        static size_t next = 0;
++        static double due = -1.0, requested = 0.0, zoneStay = 0.0;
++        static bool waiting = false;
++        const bool gameplay = load(rdram, kState) == 11u;
++        if (due < 0.0)
++        {
++            if (gameplay)
++                due = now + delay;
++            return;
++        }
++        if (waiting)
++        {
++            const bool done = load(rdram, kRequest) == 0u && static_cast<int32_t>(load(rdram, kSlot)) < 0;
++            if (!done && gameplay && load(rdram, kLoaded) != 0u && load(rdram, kDue) == 0u)
++                warp(rdram, ctx, runtime);
++            if (done && gameplay)
++            {
++                std::fprintf(stderr, "[gow-warp] arrived %s at %.1f s (%.1f s) zone=%s\n", zones[next - 1].c_str(), now,
++                             now - requested, zoneName(rdram, ctx, runtime).c_str());
++                logHeaps(rdram, "arrived");
++                waiting = false;
++                due = now + zoneStay;
++            }
++            else if (now - requested > 90.0)
++            {
++                std::fprintf(stderr, "[gow-warp] timeout %s at %.1f s (slot=%d loaded=%u request=%u state=%u)\n",
++                             zones[next - 1].c_str(), now, static_cast<int32_t>(load(rdram, kSlot)), load(rdram, kLoaded),
++                             load(rdram, kRequest), load(rdram, kState));
++                waiting = false;
++                due = now;
++            }
++            return;
++        }
++        if (now < due || !gameplay)
++            return;
++        if (next >= zones.size())
++        {
++            std::fprintf(stderr, "[gow-warp] done at %.1f s\n", now);
++            due = 1e30;
++            return;
++        }
++        const std::string &item = zones[next++];
++        const size_t at = item.find('@');
++        const std::string zone = item.substr(0, at);
++        zoneStay = at == std::string::npos ? stay : std::atof(item.c_str() + at + 1);
++        std::fprintf(stderr, "[gow-warp] request %s at %.1f s from zone=%s\n", zone.c_str(), now,
++                     zoneName(rdram, ctx, runtime).c_str());
++        requested = now;
++        waiting = true;
++        g_allocLog = 12;
++        logHeaps(rdram, "before");
++        const uint32_t name = (GPR_U32(ctx, 29) - 0x800u) & ~0xFu; // below the guest stack
++        std::memset(rdram + (name & 0x01FFFFFFu), 0, 32);
++        std::memcpy(rdram + (name & 0x01FFFFFFu), zone.c_str(), zone.size() < 31 ? zone.size() : 31);
++        call(rdram, ctx, runtime, kLoadForWarp, name);
++        warp(rdram, ctx, runtime);
++    }
++}

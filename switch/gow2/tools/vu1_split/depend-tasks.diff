@@ -1,0 +1,18 @@
+--- build/vu1dev/rt/src/lib/vu/ps2_vu1_tasks.inl	2026-12-13 11:10:04.174413000 -0300
++++ build/gow2-test/split/rt/src/lib/vu/ps2_vu1_tasks.inl	2026-12-14 20:07:30.609378800 -0300
+@@ -48,6 +48,7 @@
+     };
+ }
+ 
++static uint8_t g_depEnd[16384];
+ uint64_t VU1NativeAccess::taskDigest(VU1Interpreter &vu, const void *record, bool exact, uint64_t &ns, uint64_t &blocks)
+ {
+     const auto &r = *static_cast<const gow_vu_tasks::Record *>(record);
+@@ -78,6 +79,7 @@
+     // Time only the execution loop. Reconstruction, final pipeline flush and hashing are outside the timer.
+     auto digest = silentNativeHash(vu, &c, &ns);
+     vu_fpmode::set(fp);
++    std::memcpy(g_depEnd, data.data(), 16384);
+     blocks = vu.m_native->nativeBlocks - before;
+     const uint64_t tail[] = {s.r, s.status, vu.m_cycle, uint64_t(s.ebit), uint64_t(s.haltAfterDelaySlot),
+         uint64_t(s.stoppedByD), uint64_t(s.stoppedByT), uint64_t(s.branchPending), s.branchTarget, s.branchDelay};

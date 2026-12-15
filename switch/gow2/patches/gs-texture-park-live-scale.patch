@@ -1,0 +1,270 @@
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
+@@ -558,6 +558,8 @@
+         // patch 73: block index range (relative to blockLo) written since the last decode, so the rectangle the writes
+         // cover can be matched against the whole image before deciding on a partial re-decode.
+         uint32_t dirtyLo = ~0u, dirtyHi = 0u;
++        uint64_t imageHash = 0; // Switch port: srcHash of what the GL image holds now, for swapImage
++        bool imageHashed = false;
+     };
+ 
+     struct RenderTarget
+@@ -596,6 +598,12 @@
+     }
+ }
+ 
++#ifdef __SWITCH__
++extern "C" float gow_dynamic_scale(float current) __attribute__((weak)); // Switch port: the scale of the next frame
++#else
++static float (*const gow_dynamic_scale)(float) = nullptr;
++#endif
++
+ struct GSHwBackend::Impl
+ {
+     bool xferWatchHit = false; // GOW_GS_HW_XFERWATCH: log the next upload's first bytes
+@@ -1159,6 +1167,72 @@
+         return targets.back();
+     }
+ 
++    // Switch port: changes the internal scale between two frames. Every target keeps its picture and depth, resampled.
++    void setScale(float next)
++    {
++        next = std::clamp(next, 0.25f, 4.0f);
++        if (next == scale)
++            return;
++        flushPending();
++        const Api &g = gl();
++        scale = next;
++        g_gsMeshHalf.store(0.5f / scale, std::memory_order_release);
++        setScissorTest(false);
++        g.ColorMask(kTrue, kTrue, kTrue, kTrue);
++        g.DepthMask(kTrue);
++        constexpr GLenum kRead = 0x8CA8, kDraw = 0x8CA9;
++        for (RenderTarget &t : targets)
++        {
++            const uint32_t w = static_cast<uint32_t>(std::ceil(t.pxW * scale)), h = static_cast<uint32_t>(std::ceil(t.pxH * scale));
++            GLuint color = 0, fbo = 0;
++            g.GenTextures(1, &color);
++            g.BindTexture(kTexture2D, color);
++            g.TexImage2D(kTexture2D, 0, static_cast<GLint>(kRgba8), w, h, 0, kRgba, kUnsignedByte, nullptr);
++            g.TexParameteri(kTexture2D, kTextureMinFilter, kLinear);
++            g.TexParameteri(kTexture2D, kTextureMagFilter, kLinear);
++            g.GenFramebuffers(1, &fbo);
++            g.BindFramebuffer(kFramebuffer, fbo);
++            g.FramebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2D, color, 0);
++            g.BindFramebuffer(kRead, t.fbo);
++            g.BindFramebuffer(kDraw, fbo);
++            g.BlitFramebuffer(0, 0, t.glW, t.glH, 0, 0, w, h, kColorBufferBit, kLinear);
++            GLuint attached = 0;
++            for (auto &kv : t.depthByZbp)
++            {
++                GLuint depth = 0;
++                g.GenTextures(1, &depth);
++                g.BindTexture(kTexture2D, depth);
++                g.TexImage2D(kTexture2D, 0, static_cast<GLint>(kDepthComponent32F), w, h, 0, kDepthComponent, kFloat, nullptr);
++                g.TexParameteri(kTexture2D, kTextureMinFilter, kNearest);
++                g.TexParameteri(kTexture2D, kTextureMagFilter, kNearest);
++                g.FramebufferTexture2D(kRead, kDepthAttachment, kTexture2D, kv.second, 0);
++                g.FramebufferTexture2D(kDraw, kDepthAttachment, kTexture2D, depth, 0);
++                g.BlitFramebuffer(0, 0, t.glW, t.glH, 0, 0, w, h, kDepthBufferBit, kNearest);
++                if (kv.second == t.depth)
++                    attached = depth;
++                g.DeleteTextures(1, &kv.second);
++                kv.second = depth;
++            }
++            if (t.depthByZbp.empty() || !attached)
++                t.depth = 0; // attachDepth makes or attaches the one the next draw needs
++            else
++            {
++                g.BindFramebuffer(kFramebuffer, fbo);
++                g.FramebufferTexture2D(kFramebuffer, kDepthAttachment, kTexture2D, attached, 0);
++                t.depth = attached;
++            }
++            g.DeleteFramebuffers(1, &t.fbo);
++            g.DeleteTextures(1, &t.color);
++            t.color = color;
++            t.fbo = fbo;
++            t.glW = w;
++            t.glH = h;
++            ++t.version;
++        }
++        g.BindFramebuffer(kFramebuffer, 0);
++        std::fprintf(stderr, "[gs-scale] %.2f, %zu targets\n", scale, targets.size());
++    }
++
+     void destroy(RenderTarget &t)
+     {
+         const Api &g = gl();
+@@ -1600,12 +1674,17 @@
+         const GSTex0Reg &t = s.context.tex0;
+         uint64_t key = t.tbp0 | (static_cast<uint64_t>(t.tbw) << 14) | (static_cast<uint64_t>(t.psm & 63) << 20) |
+                        (static_cast<uint64_t>(s.textureWidth) << 26) | (static_cast<uint64_t>(s.textureHeight) << 38);
+-        key = key * 1099511628211ull ^ (static_cast<uint64_t>(s.texa.ta0) | (static_cast<uint64_t>(s.texa.ta1) << 8) | (static_cast<uint64_t>(s.texa.aem) << 16));
+-        if (isIndexed(t.psm))
+-        {
+-            key = key * 1099511628211ull ^ clutHash;
+-            key = key * 1099511628211ull ^ (t.cpsm | (t.csm << 8) | (t.csa << 16));
+-        }
++        const auto withState = [&](uint64_t k) {
++            k = k * 1099511628211ull ^ (static_cast<uint64_t>(s.texa.ta0) | (static_cast<uint64_t>(s.texa.ta1) << 8) | (static_cast<uint64_t>(s.texa.aem) << 16));
++            if (isIndexed(t.psm))
++            {
++                k = k * 1099511628211ull ^ clutHash;
++                k = k * 1099511628211ull ^ (t.cpsm | (t.csm << 8) | (t.csa << 16));
++            }
++            return k;
++        };
++        const uint64_t contentKey = withState(key ^ t.tbp0); // the same without the address
++        key = withState(key);
+         Texture &tex = textures[key];
+         tex.lastUse = ++useCounter;
+         if (tex.valid)
+@@ -1613,11 +1692,15 @@
+             ++stats.texHits;
+             return tex;
+         }
++        tex.blockLo = t.tbp0; // set before the first decode too, so the first image also has its hash
++        tex.blockHi = t.tbp0 + spanBlocks(t.psm, t.tbw, std::max<uint32_t>(1u, s.textureHeight));
+         if (textureSourceUnchanged(tex))
+         {
+             ++stats.texHits;
+             return tex;
+         }
++        if (swapImage(tex, contentKey, (static_cast<uint64_t>(s.textureWidth) << 32) | (static_cast<uint64_t>(s.textureHeight) << 8) | 1u))
++            return tex;
+         ++stats.texDecodes;
+         if (tex.dirtyBlocks != 0u && tex.blockHi > tex.blockLo)
+         {
+@@ -1795,11 +1878,15 @@
+             ++stats.texHits;
+             return tex;
+         }
++        tex.blockLo = t.tbp0; // set before the first decode too, so the first image also has its hash
++        tex.blockHi = t.tbp0 + spanBlocks(t.psm, t.tbw, std::max<uint32_t>(1u, s.textureHeight));
+         if (textureSourceUnchanged(tex))
+         {
+             ++stats.texHits;
+             return tex;
+         }
++        if (swapImage(tex, key ^ t.tbp0, (static_cast<uint64_t>(s.textureWidth) << 32) | (static_cast<uint64_t>(s.textureHeight) << 8) | 2u))
++            return tex;
+         ++stats.texDecodes;
+         if (tex.dirtyBlocks != 0u && tex.blockHi > tex.blockLo)
+         {
+@@ -1985,6 +2072,88 @@
+         return false;
+     }
+ 
++    // Switch port: the game passes many textures through the same few GS addresses, every frame, and each change decoded
++    // the new one over the old. The old image is now parked by its content, and taken back when the same bytes return.
++    // GOW_GS_TEXPARK=<MB> sets the limit of parked images (0 = off).
++    struct Parked
++    {
++        GLuint id = 0;
++        uint64_t kind = 0, bytes = 0, lastUse = 0; // kind: GL format and size, so a full park recycles storage
++    };
++    std::unordered_map<uint64_t, Parked> parked;
++    uint64_t parkedBytes = 0, parkHits = 0, parkRecycles = 0;
++    static uint64_t parkKey(uint64_t hash, uint64_t format) { return (hash ^ format) * 1099511628211ull ^ (format >> 17); }
++
++    // After textureSourceUnchanged said no. True: `tex` now holds the image of the bytes at its address.
++    bool swapImage(Texture &tex, uint64_t format, uint64_t kind)
++    {
++        static const uint64_t limit = (std::getenv("GOW_GS_TEXPARK") ? std::strtoull(std::getenv("GOW_GS_TEXPARK"), nullptr, 10) : 32ull) << 20;
++        if (limit == 0u || !tex.srcHashed)
++            return false;
++        if (tex.id && tex.imageHashed)
++        {
++            Parked &p = parked[parkKey(tex.imageHash, format)];
++            if (p.id)
++            {
++                gl().DeleteTextures(1, &p.id);
++                parkedBytes -= p.bytes;
++            }
++            p = {tex.id, kind, tex.allocatedBytes, useCounter};
++            parkedBytes += p.bytes;
++            textureBytes -= tex.allocatedBytes;
++            tex.id = 0;
++            tex.allocatedBytes = 0;
++        }
++        tex.imageHash = tex.srcHash;
++        tex.imageHashed = true;
++        auto it = parked.find(parkKey(tex.srcHash, format));
++        const bool hit = it != parked.end() && it->second.kind == kind;
++        if (!hit)
++        {
++            if (tex.id || parkedBytes <= limit)
++                return false;
++            it = parked.end();
++            for (auto i = parked.begin(); i != parked.end(); ++i)
++                if (i->second.kind == kind && (it == parked.end() || i->second.lastUse < it->second.lastUse))
++                    it = i;
++        }
++        if (it != parked.end())
++        {
++            if (tex.id)
++            {
++                gl().DeleteTextures(1, &tex.id);
++                textureBytes -= tex.allocatedBytes;
++            }
++            tex.id = it->second.id;
++            tex.allocatedBytes = it->second.bytes;
++            textureBytes += tex.allocatedBytes;
++            parkedBytes -= it->second.bytes;
++            parked.erase(it);
++        }
++        while (parkedBytes > limit + (limit >> 2))
++        {
++            auto old = parked.begin();
++            for (auto i = parked.begin(); i != parked.end(); ++i)
++                if (i->second.lastUse < old->second.lastUse)
++                    old = i;
++            gl().DeleteTextures(1, &old->second.id);
++            parkedBytes -= old->second.bytes;
++            parked.erase(old);
++        }
++        if (!hit)
++        {
++            ++parkRecycles;
++            return false;
++        }
++        ++parkHits;
++        tex.valid = true;
++        tex.pcsx2Hashed = false;
++        tex.dirtyBlocks = 0;
++        tex.dirtyLo = ~0u;
++        tex.dirtyHi = 0u;
++        return true;
++    }
++
+     void invalidateBlocks(uint32_t lo, uint32_t hi)
+     {
+         for (auto &kv : textures)
+@@ -3922,6 +4091,8 @@
+             stats.oversizedBatches = stats.zbpChanges = stats.zbpFallback = stats.depthTextures = 0;
+         stats.directDecodes = stats.indexDecodes = stats.directTexels = stats.indexTexels = 0;
+         stats.redecodeDirty = stats.redecodeSpan = stats.redecodeSamples = stats.redecodeBoxPct = 0;
++        std::fprintf(stderr, "[gs-texpark] hits=%llu recycled=%llu images=%zu mb=%.1f\n", (unsigned long long)parkHits, (unsigned long long)parkRecycles, parked.size(), parkedBytes / 1048576.0);
++        parkHits = parkRecycles = 0;
+         std::fprintf(stderr, "[gs-hw-wrap] group=%d batches=%llu tris=%llu draws=%llu\n", wrapGroupOn ? 1 : 0,
+                      (unsigned long long)stats.wrapBatches, (unsigned long long)stats.wrapTris, (unsigned long long)stats.wrapDraws);
+         stats.wrapBatches = stats.wrapTris = stats.wrapDraws = 0;
+@@ -4186,6 +4357,17 @@
+     if (!d.ensure())
+         return frame;
+     d.flushPending();
++    if (gow_dynamic_scale) // Switch port: switch/gow2/src/dynamic_scale.cpp
++        d.setScale(gow_dynamic_scale(d.scale));
++    else
++    {
++        // GOW_GS_SCALE_FLIP=<scale>:<presents>: test, alternates PS2X_GS_HW_SCALE with this one
++        static const char *flip = std::getenv("GOW_GS_SCALE_FLIP");
++        static const float base = d.scale, other = flip ? static_cast<float>(std::atof(flip)) : base;
++        static const int every = flip && std::strchr(flip, ':') ? std::max(1, std::atoi(std::strchr(flip, ':') + 1)) : 600;
++        if (flip && d.presentCount && d.presentCount % every == 0)
++            d.setScale(d.scale == base ? other : base);
++    }
+     d.endGpuSample(); // closes the frame's GPU window: the timestamps cover exactly this frame's draws
+     d.limitFrameLatency(); // zzz-326: at most frameLatencyLimit frames of draws queued on the GPU
+     ++d.presentCount;

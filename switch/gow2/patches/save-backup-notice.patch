@@ -1,0 +1,13 @@
+diff --git a/PS2Recomp/ps2xRuntime/include/runtime/gow_save_backup.h b/PS2Recomp/ps2xRuntime/include/runtime/gow_save_backup.h
+index 466bdef..34a7cc3 100644
+--- a/PS2Recomp/ps2xRuntime/include/runtime/gow_save_backup.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/gow_save_backup.h
+@@ -97,7 +97,7 @@ namespace gow_saves
+ 
+     inline void automaticBackup()
+     {
+-        const auto result = snapshot("", "auto");
++        if (!std::getenv("GOW_SAVES_DIR")) return; const auto result = snapshot("", "auto"); // Switch port (save-backup-notice.patch): no launcher, no backup and no "backup failed" notice
+         notification.store(result.ok ? 1 : -1, std::memory_order_release);
+     }
+ }

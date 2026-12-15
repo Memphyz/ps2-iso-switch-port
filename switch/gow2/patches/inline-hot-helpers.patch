@@ -1,0 +1,45 @@
+--- a/PS2Recomp/ps2xRuntime/include/ps2_runtime.h
++++ b/PS2Recomp/ps2xRuntime/include/ps2_runtime.h
+@@ -394,14 +394,15 @@
+     const EeScheduler &eeScheduler() const;
+     void postEeEvent(EeEvent event);
+     // GOW-Port: the generated code's checkpoint: the quiet-cycle fast path inline, the full checkpoint out of line.
+-    bool eeCheckpointDue(uint32_t cycles = 32u) noexcept
++    // Switch port (switch/gow/patches): always inline, as advanceQuiet.
++    __attribute__((always_inline)) bool eeCheckpointDue(uint32_t cycles = 32u) noexcept
+     {
+         return !m_eeClock.advanceQuiet(cycles) && eeCheckpointDueFull(cycles);
+     }
+     // gow-native-pc: the two halves of eeCheckpointDue for the register-locals generated code (ps2_cg.h), which writes
+     // its registers back to ctx only when the full checkpoint runs: eeCheckpointDue(c) == !eeCheckpointQuiet(c) &&
+     // eeCheckpointFull(c).
+-    bool eeCheckpointQuiet(uint32_t cycles) noexcept { return m_eeClock.advanceQuiet(cycles); }
++    __attribute__((always_inline)) bool eeCheckpointQuiet(uint32_t cycles) noexcept { return m_eeClock.advanceQuiet(cycles); }
+     bool eeCheckpointFull(uint32_t cycles) noexcept { return eeCheckpointDueFull(cycles); }
+     // gow-native-pc: COP0 Count ("mfc0 / mtc0 Count" in the generated code) ticks with the EE cycle counter. The
+     // recompiler used to read ctx->cop0_count, which nothing advanced: God of War's 0x185A20 works until Count passes a
+--- a/PS2Recomp/ps2xRuntime/include/ps2_runtime_macros.h
++++ b/PS2Recomp/ps2xRuntime/include/ps2_runtime_macros.h
+@@ -459,7 +459,8 @@
+ // GOW-Port: the scratchpad (16 KB at 0x70000000, alias 0xF0000000) is plain memory with no side effects, so aligned
+ // accesses go straight to it instead of through runtime->Load/Store (37-156 M accesses per zone run; see
+ // docs/performance.md). Unaligned ones still take the runtime path, which raises the address error.
+-static inline uint8_t *Ps2ScratchpadFastPtr(uint32_t addr, uint32_t bytes)
++// Switch port (switch/gow/patches): forced inline; GCC kept it out of line in the game's unity batches.
++static PS2_FORCEINLINE uint8_t *Ps2ScratchpadFastPtr(uint32_t addr, uint32_t bytes)
+ {
+     const uint32_t offset = (addr & 0x7FFFFFFFu) - PS2_SCRATCHPAD_BASE;
+     if (offset >= PS2_SCRATCHPAD_SIZE || (addr & (bytes - 1u)) != 0u)
+--- a/PS2Recomp/ps2xRuntime/include/runtime/ee_checkpoint_clock.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/ee_checkpoint_clock.h
+@@ -22,7 +22,9 @@
+     // While the cycles stay below quietCycles and no other thread asked for a checkpoint, the full checkpoint would
+     // only add cycles and return false: advance the clock here and defer the timer and IOP cycles. Returns false
+     // when the full checkpoint has to run (EeScheduler::checkpointDue); same results at the same checkpoints.
+-    [[nodiscard]] bool advanceQuiet(uint32_t cycles) noexcept
++    // Switch port (switch/gow/patches): always inline. Clang inlines it on the PC; GCC, past its unit-growth limits
++    // in the game's unity batches, left an out-of-line call at every checkpoint (tens of millions per second).
++    [[nodiscard]] __attribute__((always_inline)) bool advanceQuiet(uint32_t cycles) noexcept
+     {
+         const uint64_t elapsed = cycles != 0u ? cycles : 1u;
+         if (elapsed >= quietCycles || checkpointPending.load(std::memory_order_relaxed) ||

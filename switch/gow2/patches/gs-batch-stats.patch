@@ -1,0 +1,113 @@
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
+index 5a3a38c..a62bca5 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
+@@ -859,7 +859,7 @@ struct GSHwBackend::Impl
+     // Unset: one predictable branch per call, nothing else. `submit` runs on the GS worker (see the queue in gs_frontend).
+     struct Cost
+     {
+-        bool on = std::getenv("GOW_GS_COST") != nullptr;
++        bool on = std::getenv("GOW_GS_COST") != nullptr || std::getenv("GOW_GS_BATCH_STATS") != nullptr;
+         uint64_t submitTicks = 0, submits = 0;
+         uint64_t compareTicks = 0, compares = 0, stateFlushes = 0;
+         uint64_t flushTicks = 0, flushes = 0;
+@@ -870,6 +870,13 @@ struct GSHwBackend::Impl
+     } cost;
+ #if defined(_M_X64) || defined(__x86_64__)
+     static uint64_t costTicks() { return __rdtsc(); }
++#elif defined(__aarch64__) // Switch port (gs-batch-stats.patch): the generic timer, 19.2 MHz (Horizon traps cntvct_el0)
++    static uint64_t costTicks()
++    {
++        uint64_t t;
++        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t));
++        return t;
++    }
+ #else
+     static uint64_t costTicks() { return 0u; }
+ #endif
+@@ -2171,6 +2178,44 @@ struct GSHwBackend::Impl
+     }
+ 
+     // ---- drawing --------------------------------------------------------------------------------------------------
++    // Switch port (gs-batch-stats.patch), GOW_GS_BATCH_STATS=1: what changed from one batch to the next, as a set of letters
++    // (F target, S scissor, Z depth test or write masks, B blend, T texture, P palette, W wrap or filter, U shader
++    // values only), with the batches and vertices of each set. Says which state a batch would have to carry per draw.
++    std::map<std::string, std::pair<uint64_t, uint64_t>> breakSets;
++    GSDrawState breakPrev{};
++    uint64_t breakClut = 0;
++    void noteBreak(const GSDrawState &s, size_t vertices)
++    {
++        const GSContext &a = breakPrev.context, &b = s.context;
++        std::string set;
++        if (a.frame.fbp != b.frame.fbp || a.frame.fbw != b.frame.fbw || a.frame.psm != b.frame.psm || a.zbuf.zbp != b.zbuf.zbp) set += 'F';
++        if (a.scissor.x0 != b.scissor.x0 || a.scissor.x1 != b.scissor.x1 || a.scissor.y0 != b.scissor.y0 || a.scissor.y1 != b.scissor.y1) set += 'S';
++        if (((a.test ^ b.test) >> 16) != 0u || a.zbuf.zmask != b.zbuf.zmask || a.frame.fbmsk != b.frame.fbmsk) set += 'Z';
++        if (a.alpha != b.alpha || breakPrev.prim.abe != s.prim.abe) set += 'B';
++        if (breakPrev.prim.tme != s.prim.tme || (s.prim.tme && (a.tex0.tbp0 != b.tex0.tbp0 || a.tex0.tbw != b.tex0.tbw || a.tex0.psm != b.tex0.psm ||
++                                                              breakPrev.textureWidth != s.textureWidth || breakPrev.textureHeight != s.textureHeight))) set += 'T';
++        if (s.prim.tme && isIndexed(b.tex0.psm) && breakClut != clutHash) set += 'P';
++        if (s.prim.tme && (a.clamp != b.clamp || breakPrev.linearFilter != s.linearFilter)) set += 'W';
++        if (set.empty())
++            set = breakPrev == s ? "none" : "U";
++        auto &e = breakSets[set];
++        ++e.first, e.second += vertices;
++        breakPrev = s, breakClut = clutHash;
++    }
++    void reportBreaks()
++    {
++        std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> sets(breakSets.begin(), breakSets.end());
++        std::sort(sets.begin(), sets.end(), [](const auto &x, const auto &y) { return x.second.first > y.second.first; });
++        std::string line;
++        for (size_t i = 0; i < sets.size() && i < 24u; ++i)
++            line += " " + sets[i].first + "=" + std::to_string(sets[i].second.first) + "/" + std::to_string(sets[i].second.second);
++        std::fprintf(stderr, "[gs-breaks] clut_flush=%llu transfer_flush=%llu texflush=%llu presents=%d set=batches/vertices:%s\n",
++                     (unsigned long long)flushClut, (unsigned long long)flushTransfer, (unsigned long long)flushTexture, presentCount, line.c_str());
++        breakSets.clear();
++        flushClut = flushTransfer = flushTexture = 0;
++    }
++    uint64_t flushClut = 0, flushTransfer = 0, flushTexture = 0; // batches ended by those commands
++
+     static bool sameState(const GSDrawState &a, const GSDrawState &b)
+     {
+         return a == b;
+@@ -3085,6 +3130,8 @@ struct GSHwBackend::Impl
+             }
+         } oneCost{cost, costOn, costStart};
+         const Api &g = gl();
++        if (costOn)
++            noteBreak(s, verts.size());
+         ++frameBatch;
+         if (onlyLo >= 0 && (frameBatch < onlyLo || frameBatch > onlyHi) && s.context.frame.fbp == 0 && s.context.frame.fbw == 8 && !(s.prim.tme && s.context.tex0.tbp0 == 0))
+             return;
+@@ -3708,6 +3755,7 @@ struct GSHwBackend::Impl
+                      "tex_scan=%.0f tex_resolve=%.0f tex_pack=%.0f\n",
+                      secTgt, secFbo, secPState, secLookup, secBind, secScan, secResolve, secPack);
+         prev = cost;
++        reportBreaks();
+     }
+ 
+     void reportStats()
+@@ -3873,6 +3921,7 @@ void GSHwBackend::SubmitRun(const GSDrawState &state, const GSVertex *vertices,
+ void GSHwBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ {
+     Impl &d = *m_impl;
++    d.flushClut += d.havePending;
+     d.flushPending();
+     if (d.initialized)
+         d.store.LoadClut(tex0, texclut, [&d](const GSTex0Reg &t, uint32_t width, const uint16_t *xy, uint32_t count, uint32_t *words)
+@@ -3885,6 +3934,7 @@ void GSHwBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ void GSHwBackend::BeginTransfer(const GSTransferCommand &command)
+ {
+     Impl &d = *m_impl;
++    d.flushTransfer += d.havePending;
+     d.flushPending();
+     d.store.BeginTransfer(command);
+     d.noteTransfer(command);
+@@ -3942,6 +3992,7 @@ void GSHwBackend::Flush()
+ 
+ void GSHwBackend::TextureFlush()
+ {
++    m_impl->flushTexture += m_impl->havePending;
+     m_impl->flushPending(); // textures are re-read from the store when an upload overlaps them, not on TEXFLUSH
+ }
+ 

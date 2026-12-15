@@ -1,0 +1,78 @@
+--- a/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
+@@ -445,7 +445,11 @@
+     // stop, bisection, depth limit), its entry bookkeeping too, and returns its slot: the block jumps to it directly (one
+     // indirect jump per block exit instead of one shared one in the dispatch loop). nullptr: the block returns
+     // next | kVu1nDone and runNative continues from there.
++    // Switch port (switch/gow/patches/vu1n-inline-chain.patch): chain() is inline below and does the common exit (both
++    // blocks on idle timing, no tail, no scalar starts, no entry lane check, no commit due) itself, in the block's own
++    // code; everything else goes to chainFull, the former out-of-line chain().
+     static VU1Interpreter::NativeState::Slot *chain(VU1NativeCtx &n, uint32_t next);
++    static VU1Interpreter::NativeState::Slot *chainFull(VU1NativeCtx &n, uint32_t next);
+     // Finishes the current block even on false: callers must not invoke chain again for the same exit.
+     static bool chainSelf(VU1NativeCtx &n, uint32_t selfPc)
+     {
+@@ -967,6 +971,52 @@
+     }
+ }
+ 
++// Switch port (switch/gow/patches/vu1n-inline-chain.patch): see VU1NativeAccess::chain's declaration. Same state changes
++// as chainFull's path for such a pair of blocks (finishBlockTiming without scalar work, the idle entry table).
++// GOW_VU1N_INLINE_CHAIN=0, GOW_VU1_COST or GOW_VU1_OPSTAT: always chainFull (its counters).
++inline const bool kVu1nInlineChain = [] {
++    const char *v = std::getenv("GOW_VU1N_INLINE_CHAIN");
++    return !(v && v[0] == '0') && !std::getenv("GOW_VU1_COST") && !std::getenv("GOW_VU1_OPSTAT");
++}();
++
++inline VU1Interpreter::NativeState::Slot *VU1NativeAccess::chain(VU1NativeCtx &n, uint32_t next)
++{
++    using NS = VU1Interpreter::NativeState;
++    VU1Interpreter &vu = *n.vu;
++    NS &ns = *vu.m_native;
++    const NS::Slot &cur = *static_cast<const NS::Slot *>(n.slot);
++    const uint32_t pc = next & 0x3FF8u;
++    NS::Slot &sl = ns.slots[pc >> 3];
++    const auto &context = *static_cast<const VU1Interpreter::StepContext *>(n.context);
++    const uint64_t end = n.start + cur.idleEnd;
++    if (!kVu1nInlineChain || !cur.fastChain || n.cyc != cur.idle || pc == n.pc || !n.chain || ns.diag ||
++        n.depth >= 4096u || vu.m_stopRequested || end >= context.budgetEnd || end >= vu.m_nextCommitCycle ||
++        pc + 8u > context.codeSize || !sl.known || !sl.fn || !sl.fastChain ||
++        ((sl.laneReq[0] & ~n.known0) | (sl.laneReq[1] & ~n.known1)) != 0u) [[unlikely]]
++        return chainFull(n, next);
++    NS::Hist &h = ns.hist[ns.histNext];
++    h.bt = cur.bt;
++    h.cyc = cur.idle;
++    h.cycId = 0u;
++    h.start = n.start;
++    h.end = end;
++    ns.histNext = (ns.histNext + 1u) & (NS::kHist - 1u);
++    ++ns.histCount;
++    vu.m_cycle = end;
++    n.pairs += cur.pairs;
++    ++n.blocks;
++    vu.m_state.pc = next & 0x3FFFu;
++    n.known0 = (n.known0 & sl.laneKeep[0]) | sl.laneGen[0] | 0xFu;
++    n.known1 = (n.known1 & sl.laneKeep[1]) | sl.laneGen[1];
++    n.cyc = sl.idle;
++    n.start = end;
++    n.slot = &sl;
++    n.pc = pc;
++    n.cycId = 0u;
++    ++n.depth;
++    return &sl;
++}
++
+ #if defined(_MSC_VER)
+ #pragma float_control(pop)
+ #endif
+--- a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
++++ b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
+@@ -1094,7 +1094,7 @@
+ 
+ // gow-native-pc: block chaining, see the declaration. The exit half is runNative's code after a block, the entry half its
+ // code before one; the entry half changes nothing until every condition runNative would handle itself has passed.
+-VU1Interpreter::NativeState::Slot *VU1NativeAccess::chain(VU1NativeCtx &n, uint32_t next)
++VU1Interpreter::NativeState::Slot *VU1NativeAccess::chainFull(VU1NativeCtx &n, uint32_t next) // Switch port: was chain()
+ {
+     // Keep diagnostic branches out of the ordinary per-block body; guest timing is identical.
+     static const bool detailed = vu1op::enabled() || std::getenv("GOW_VU1_COST") != nullptr;

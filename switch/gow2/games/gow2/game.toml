@@ -1,0 +1,48 @@
+# Game profile: God of War II (PS2, NTSC-U, SCUS-97481 v1.01) for gow-native-pc's pipeline, which only ships a
+# "planned" one. Copy it over games/gow2/game.toml in build/gow2-pc (docs/jogos/god-of-war-2/build.md).
+# The function map, recompiler configuration and overrides are upstream/GoW2-nativo-PS2's, for this exact executable.
+id = "gow2"
+title = "God of War II"
+status = "in-progress"
+
+[executable]
+name = "SCUS_974.81"
+serial = "SCUS-97481"
+crc = "2F123FD8"
+text_sha1 = "b6f2a4fced536d5d01b5ab3fb4dccddee93fa02a" # whole ELF: e6a62a0f3e781c29513f563f4625b9b3a9103c56
+
+[runtime]
+# relative to build/gow2-pc/engine/runtime
+recompiler_template = "../../../../upstream/GoW2-nativo-PS2/config/recomp.template.toml"
+function_map = "../../../../upstream/GoW2-nativo-PS2/config/funcmap.csv"
+overrides = ["../../../../upstream/GoW2-nativo-PS2/overrides/gow2_overrides.cpp"]
+vu1_generator = "tools/vu1/generar_vu1.cpp"
+vu1_native_generator = "tools/vu1/vu1n_gen.py"
+vu1_native_heads = "../../../../upstream/GoW2-nativo-PS2/tools/vu1/vu1n_heads.txt"
+iop_native_generator = "tools/iop/iopn_gen.py"
+
+[disc]
+# GODOFWAR.TOC has another layout than God of War's, so `toc` stays empty: the pipeline would misread it.
+# tools/gow2_toc.py does that step.
+toc = ""
+paks = ["PART1.PAK"]
+iop_modules_dir = "IOP_MOD"
+text_files = []
+
+[build]
+unity_batch = 16
+
+[optimize]
+# title -> New Game -> Rhodes, X every 3 s (GoW2-nativo-PS2 docs/NOTES.md)
+seconds = 300
+pad_script = "15:start"
+
+[diagnostics]
+frame_pc = "0x14E380" # sends each game frame to the GS, once per frame
+
+[[editions]]
+id = "usa"
+kind = "original"
+language = "en"
+label = "English (USA)"
+elf_crc = "2F123FD8"

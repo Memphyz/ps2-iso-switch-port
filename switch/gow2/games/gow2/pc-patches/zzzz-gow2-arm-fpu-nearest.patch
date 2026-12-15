@@ -1,0 +1,44 @@
+Switch: the EE's division and square root round to nearest with two FPCR writes instead of two fesetround calls
+(x86 unchanged; the same registers and results).
+
+--- a/PS2Recomp/ps2xRuntime/include/ps2_runtime_macros.h
++++ b/PS2Recomp/ps2xRuntime/include/ps2_runtime_macros.h
+@@ -231,20 +231,38 @@
+ 
+ inline float ps2FpuDivideNearest(float dividend, float divisor)
+ {
++#if defined(__aarch64__) && defined(__GNUC__)
++    // sse2neon's _mm_setcsr goes through fesetround, twice per division. FPCR.RMode (bits 22-23) is all that changes.
++    float result;
++    uint64_t saved, nearest;
++    __asm__("mrs %1, fpcr\n\tbic %2, %1, #0xC00000\n\tmsr fpcr, %2\n\tfdiv %s0, %s3, %s4\n\tmsr fpcr, %1"
++            : "=&w"(result), "=&r"(saved), "=&r"(nearest) : "w"(dividend), "w"(divisor));
++    return result;
++#else
+     const uint32_t csr = _mm_getcsr();
+     _mm_setcsr(csr & ~0x6000u);
+     const float result = _mm_cvtss_f32(_mm_div_ss(_mm_set_ss(dividend), _mm_set_ss(divisor)));
+     _mm_setcsr(csr);
+     return result;
++#endif
+ }
+ 
+ inline float ps2FpuSqrtNearest(float value)
+ {
++#if defined(__aarch64__) && defined(__GNUC__)
++    // sse2neon's _mm_setcsr goes through fesetround, twice per division. FPCR.RMode (bits 22-23) is all that changes.
++    float result;
++    uint64_t saved, nearest;
++    __asm__("mrs %1, fpcr\n\tbic %2, %1, #0xC00000\n\tmsr fpcr, %2\n\tfsqrt %s0, %s3\n\tmsr fpcr, %1"
++            : "=&w"(result), "=&r"(saved), "=&r"(nearest) : "w"(value));
++    return result;
++#else
+     const uint32_t csr = _mm_getcsr();
+     _mm_setcsr(csr & ~0x6000u);
+     const float result = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(value)));
+     _mm_setcsr(csr);
+     return result;
++#endif
+ }
+ 
+ inline float ps2FpuDivide(uint32_t &fcr31, float dividend, float divisor)
