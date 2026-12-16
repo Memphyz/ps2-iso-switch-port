@@ -1,0 +1,1051 @@
+diff --git a/Makefile b/Makefile
+index f3e3151..de7a652 100644
+--- a/Makefile
++++ b/Makefile
+@@ -61,7 +61,7 @@ CXXFLAGS	:= $(CFLAGS)
+ 
+ ASFLAGS	:=	-g $(ARCH)
+ LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) \
+-			-Wl,--wrap=envIsSyscallHinted
++			-Wl,--wrap=envIsSyscallHinted -Wl,--wrap=envGetOwnProcessHandle -Wl,--wrap=fopen -Wl,--wrap=fopen64 -Wl,--wrap=opendir -Wl,--wrap=stat
+ 
+ # Prefer a mounted custom Mesa build when present.
+ # Example:
+@@ -100,7 +100,7 @@ else
+ MESA_LIBS := -lEGL -lGLESv2 -lglapi -ldrm_nouveau
+ endif
+ 
+-LIBS	:= -lopenal -lSDL2 $(MESA_LIBS) -lminizip -lz -lnx -lm -lzstd
++LIBS	:= -lavformat -lavcodec -lswresample -lavutil -ldav1d -lbz2 -llzma -lopenal -lSDL2 $(MESA_LIBS) -lminizip -lz -lnx -lm -lzstd
+ 
+ #---------------------------------------------------------------------------------
+ # list of directories containing libraries, this must be the top level containing
+diff --git a/source/config.c b/source/config.c
+index c981d54..3040561 100644
+--- a/source/config.c
++++ b/source/config.c
+@@ -18,6 +18,8 @@
+   CONFIG_VAR_INT(screen_height);                                               \
+   CONFIG_VAR_INT(clarity);                                                     \
+   CONFIG_VAR_INT(shadows);                                                     \
++  CONFIG_VAR_INT(shadow_strength);                                             \
++  CONFIG_VAR_INT(effects);                                                     \
+   CONFIG_VAR_INT(trilinear_filter);                                            \
+   CONFIG_VAR_INT(disable_mipmaps);                                             \
+   CONFIG_VAR_INT(nintendo_button_glyphs);                                      \
+@@ -28,6 +30,11 @@
+   CONFIG_VAR_INT(gl_thread);                                                   \
+   CONFIG_VAR_INT(audio_quality);                                               \
+   CONFIG_VAR_INT(phone_mode);                                                  \
++  CONFIG_VAR_INT(cpu_mhz); \
++  CONFIG_VAR_INT(gpu_mhz); \
++  CONFIG_VAR_INT(emc_mhz); \
++  CONFIG_VAR_INT(fps_limit); \
++  CONFIG_VAR_INT(fps_log); \
+   CONFIG_VAR_INT(anisotropy);                                                  \
+   CONFIG_VAR_STR(gl_driver);                                                   \
+   CONFIG_VAR_STR(mod_file);
+@@ -67,7 +74,9 @@ int read_config(const char *file) {
+   config.screen_width = -1; // auto
+   config.screen_height = -1;
+   config.clarity = 0; // Low
+-  config.shadows = 0; // Off
++  config.shadows = 1; // Low: one sun shadow map, under 1 fps in the heaviest view
++  config.shadow_strength = 170;
++  config.effects = 0; // from clarity
+   config.trilinear_filter = 0;
+   config.disable_mipmaps = 0;
+   config.nintendo_button_glyphs = 1;
+@@ -78,6 +87,11 @@ int read_config(const char *file) {
+   config.gl_thread = 0;
+   config.audio_quality = 1;
+   config.phone_mode = 1;
++  config.cpu_mhz = 1963;
++  config.gpu_mhz = 921;
++  config.emc_mhz = 1600;
++  config.fps_limit = 30;
++  config.fps_log = 0;
+   config.anisotropy = 4;
+   strlcpy(config.gl_driver, "nvc0", sizeof(config.gl_driver));
+ 
+diff --git a/source/config.h b/source/config.h
+index bc830e6..6faf36b 100644
+--- a/source/config.h
++++ b/source/config.h
+@@ -36,6 +36,8 @@ typedef struct {
+   int screen_height;
+   int clarity;
+   int shadows;
++  int shadow_strength; // percent of the scene's own shadow darkness
++  int effects; // 0 = from clarity, 1..3 = low, medium, high
+   int trilinear_filter;
+   int disable_mipmaps;
+   int nintendo_button_glyphs;
+@@ -46,6 +48,11 @@ typedef struct {
+   int gl_thread;
+   int audio_quality;
+   int phone_mode;
++  int cpu_mhz;
++  int gpu_mhz;
++  int emc_mhz;
++  int fps_limit;
++  int fps_log;
+   int anisotropy;
+   char gl_driver[0x20];
+   char mod_file[0x100];
+diff --git a/source/hooks/game.c b/source/hooks/game.c
+index 8c26182..e51a0b7 100644
+--- a/source/hooks/game.c
++++ b/source/hooks/game.c
+@@ -20,6 +20,7 @@
+ 
+ #include "../asset_archive.h"
+ #include "../config.h"
++#include "../perf.h"
+ #include "../hooks.h"
+ #include "../jni_patch.h"
+ #include "../so_util.h"
+@@ -169,7 +170,11 @@ static void BullySettings_ApplyConfig(void *this_ptr)
+   settings->resolution_setting = native_resolution;
+   // Native profile shadows use Off=0, Low=2, Medium=3, High=4.
+   settings->shadow_profile = shadow_profile;
+-  settings->effects_level = clarity + 1;
++  // WorldSceneView::Update draws shadow maps only from effects level 2 up, so
++  // at clarity 0 the shadows key did nothing.
++  settings->effects_level = config.effects > 0 ? (config.effects > 3 ? 3 : config.effects) : clarity + 1;
++  if (shadows > 0 && settings->effects_level < 2)
++    settings->effects_level = 2;
+   settings->shadow_setting = shadows;
+ }
+ 
+@@ -1134,10 +1139,6 @@ void AND_DisplayInitialize_hook(void *env) {
+   debugPrintf("AND_DisplayInitialize_hook: stubbed (no splash screen)\n");
+ }
+ 
+-static void ControllerScene_ShowGamepadInstructions_hook(void *this_ptr) {
+-  (void)this_ptr;
+-}
+-
+ static void HUDScene_OnSwitchToGamepad_hook(void *this_ptr) {
+   (void)this_ptr;
+ }
+@@ -1593,6 +1594,7 @@ void OS_ScreenSwapBuffers_hook(void) {
+     debugPrintf("OS_ScreenSwapBuffers_hook: swap #%d\n", g_swap_count);
+   g_swap_count++;
+   eglSwapBuffers(g_egl_display, g_egl_surface);
++  perf_frame();
+ }
+ extern int diag_get_egl_swap_count(void);
+ int diag_get_swap_count(void) {
+@@ -1995,6 +1997,35 @@ void OrigInitialize_hook(void *this_ptr) {
+ #define ORIG_INITIALIZE_GOT 0x1233820
+ #define ORIG_PRETICK_GOT 0x1233838
+ 
++// Application::ClampFPS(double), the engine's frame limiter: 1/[this+28] s a frame, 30 as shipped
++#define CLAMP_FPS_GOT 0x1222810
++static double (*ClampFPS_real)(void *app, double dt);
++// UISystem *GUI; byte +233 is "the last input came from a gamepad". The game
++// starts in touch mode and goes back to it on any touch event: the on-screen
++// buttons. Never touch here (see also patch_no_touch).
++#define GUI_OFFSET 0x12646e0
++static double ClampFPS_hook(void *app, double dt) {
++  uint8_t *gui = *(uint8_t **)((uintptr_t)text_virtbase + GUI_OFFSET);
++  if (gui)
++    gui[233] = 1;
++  if (config.fps_limit > 0)
++    *(float *)((uintptr_t)app + 28) = (float)config.fps_limit;
++  return ClampFPS_real(app, dt);
++}
++
++static void patch_insn(uintptr_t offset, uint32_t from, uint32_t to) {
++  uint32_t *p = (uint32_t *)((uintptr_t)text_base + offset);
++  if (*p == from)
++    *p = to;
++  else
++    debugPrintf("patch_insn: %lx holds %08x, not %08x\n", offset, *p, from);
++}
++
++static void patch_no_touch(void) {
++  patch_insn(0x8ab064, 0x2a1f03e8, 0x52800028);  // UISystem::InputEvent: touch also counts as gamepad
++  patch_insn(0x105b434, 0x52800021, 0x2a1f03e1); // InputController::Update: gamepad mode even before the first input
++}
++
+ static void (*OrigPretick_real)(void *this_ptr, int flag);
+ 
+ static void OrigPretick_hook(void *this_ptr, int flag) {
+@@ -2014,6 +2045,10 @@ void patch_game_post_finalize(void) {
+   debugPrintf("GOT-patched OrigInitialize: real=%p hook=%p\n",
+               (void *)OrigInitialize_real, (void *)OrigInitialize_hook);
+ 
++  uintptr_t *got_clamp = (uintptr_t *)((uintptr_t)text_virtbase + CLAMP_FPS_GOT);
++  ClampFPS_real = (double (*)(void *, double))*got_clamp;
++  *got_clamp = (uintptr_t)ClampFPS_hook;
++
+   // GOT-patch OrigPretick
+   uintptr_t *got_pre =
+       (uintptr_t *)((uintptr_t)text_virtbase + ORIG_PRETICK_GOT);
+@@ -2023,7 +2058,40 @@ void patch_game_post_finalize(void) {
+               (void *)OrigPretick_real, (void *)OrigPretick_hook);
+ }
+ 
++// The shadow mask is drawn into the target's second texture with
++// glDrawBuffers(1, {COLOR_ATTACHMENT1}). OpenGL ES forbids that: phone drivers
++// let it pass, Mesa refuses it, the mask lands on the frame and is cleared with
++// it, and the game has no shadows. The game binds that texture to a framebuffer
++// of its own on Adreno (flag at +2053). Only that branch is forced: the flag
++// itself also changes texture formats.
++static void patch_shadow_mask_target(void) {
++  const uintptr_t fn = so_find_addr(
++      "_ZN11RendererES314BeginRenderingEP14RenderTarget2Diiii");
++  uint32_t *insn = (uint32_t *)(fn + 0x60);
++  if (insn[-1] != 0x39601668 || insn[0] != 0x340000C8) {
++    debugPrintf("shadow mask patch: unexpected code %08x %08x\n", insn[-1], insn[0]);
++    return;
++  }
++  insn[0] = 0xD503201F; // nop
++}
++
++// Shadow level 1 draws one shadow map and filters it with a single tap; levels
++// 2 and 3 draw two maps and use five taps. The second map is what costs frame
++// rate, so level 1 gets the soft filter too.
++static void patch_shadow_soft_filter(void) {
++  uint32_t *insn =
++      (uint32_t *)(so_find_addr("_ZN14WorldSceneView6UpdateEf") + 0x43C);
++  if (insn[0] != 0x9A898141) { // csel x1, x10 (shadow_hi), x9 (shadow), hi
++    debugPrintf("shadow filter patch: unexpected code %08x\n", insn[0]);
++    return;
++  }
++  insn[0] = 0xAA0A03E1; // mov x1, x10
++}
++
+ void patch_game(void) {
++  patch_shadow_mask_target();
++  patch_shadow_soft_filter();
++
+   // NVThreadGetCurrentJNIEnv must return our fake JNI env
+   extern void *NVThreadGetCurrentJNIEnv(void);
+   hook_arm64(so_find_addr("_Z24NVThreadGetCurrentJNIEnvv"),
+@@ -2051,6 +2119,8 @@ void patch_game(void) {
+   // Keep original EGL thread/swap functions so the engine's hidden state
+   // transitions are preserved. jni_start now seeds their internal EGL globals.
+ 
++  patch_no_touch();
++
+   // Hook SetGameState to log game state transitions
+   // Pre-resolve MainMenu::UpdateAccess NOW — so_find_addr_rx reads from
+   // text_base which becomes Perm_None after so_finalize, so it cannot be called
+@@ -2103,16 +2173,11 @@ void patch_game(void) {
+   // (uintptr_t)ret0); hook_arm64(so_find_addr("_Z18OS_ServiceOpenLinkPKc"),
+   // (uintptr_t)ret0);
+ 
+-  // don't have movie playback yet
+-  hook_arm64(so_find_addr("_Z12OS_MoviePlayPKcbbf"), (uintptr_t)ret0);
+-  hook_arm64(so_find_addr("_Z12OS_MovieStopv"), (uintptr_t)ret0);
++  // OS_MoviePlay, Stop and IsPlaying: movie_patch.c
+   hook_addr_ret0(
+       so_find_addr("_Z20OS_MovieSetSkippableb")); // 4B func, inline ret0
+   hook_addr_ret0(
+       so_find_addr("_Z17OS_MovieTextScalei")); // 4B func, inline ret0
+-  hook_arm64(so_find_addr("_Z17OS_MovieIsPlayingPi"), (uintptr_t)ret0);
+-  hook_arm64(so_find_addr("_Z20OS_MoviePlayinWindowPKciiiibbf"),
+-             (uintptr_t)ret0);
+   hook_arm64(so_find_addr("_Z15OS_MovieSetTextPKcbb"), (uintptr_t)ret0);
+   hook_arm64(so_find_addr("_Z13OS_MoviePauseb"), (uintptr_t)ret0);
+   hook_addr_ret0(
+@@ -2187,8 +2252,8 @@ void patch_game(void) {
+   hook_arm64(so_find_addr("_Z16OS_GetAppVersionv"),
+              (uintptr_t)OS_GetAppVersion_hook);
+ 
+-  hook_arm64(so_find_addr("_ZN15ControllerScene23ShowGamepadInstructionsEv"),
+-             (uintptr_t)ControllerScene_ShowGamepadInstructions_hook);
++  // ControllerScene::ShowGamepadInstructions stays native: with touch gone,
++  // it is what tells the player which buttons a class or minigame uses.
+   hook_arm64(so_find_addr("_ZN8HUDScene17OnSwitchToGamepadEv"),
+              (uintptr_t)HUDScene_OnSwitchToGamepad_hook);
+   hook_arm64(so_find_addr("_ZN11MenuWrapper12CheckGamepadEv"),
+diff --git a/source/imports.c b/source/imports.c
+index ebeabce..753f321 100644
+--- a/source/imports.c
++++ b/source/imports.c
+@@ -38,6 +38,8 @@
+ #include <malloc.h>
+ 
+ #include "config.h"
++#include "perf.h"
++#include "movie_patch.h"
+ #include "cpplib_loader.h"
+ #include "so_util.h"
+ #include "util.h"
+@@ -1317,8 +1319,37 @@ GLuint glCreateShader_wrapper(GLenum type)
+   return s;
+ }
+ 
++// config.shadow_strength: the shadow effects end in "shadowAmt * shadowparam.x",
++// and shadowparam.x comes from the scene. Scale it there; 0.85 keeps some detail
++// inside the darkest shadow.
++static bool shader_darken_shadow(GLuint shader, const GLchar *src, int len)
++{
++  static const char needle[] = "shadowAmt * shadowparam.x";
++  char *copy, *at;
++  bool done = false;
++  if (config.shadow_strength == 100 || !(copy = malloc(len + 1)))
++    return false;
++  memcpy(copy, src, len);
++  copy[len] = 0;
++  if ((at = strstr(copy, needle)))
++  {
++    char factor[64];
++    *at = 0;
++    snprintf(factor, sizeof(factor), "shadowAmt * min(shadowparam.x * %d.%02d, 0.85)",
++             config.shadow_strength / 100, config.shadow_strength % 100);
++    const GLchar *parts[3] = {copy, factor, at + sizeof(needle) - 1};
++    glShaderSource(shader, 3, parts, NULL);
++    done = true;
++  }
++  free(copy);
++  return done;
++}
++
+ void glShaderSource_wrapper(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length)
+ {
++  if (count == 1 && string && string[0] &&
++      shader_darken_shadow(shader, string[0], length && length[0] >= 0 ? length[0] : (int)strlen(string[0])))
++    return;
+   if (count > 0 && string && string[0])
+   {
+     int len = length ? length[0] : (int)strlen(string[0]);
+@@ -1331,11 +1362,13 @@ EGLBoolean eglSwapBuffers_wrapper(EGLDisplay dpy, EGLSurface surface)
+ {
+   EGLBoolean ok;
+ 
++  movie_draw_frame();
+   egl_call_lock();
+   if (debugPrintf_enabled() && (g_egl_swap_count < 5 || (g_egl_swap_count % 300 == 0)))
+     debugPrintf("eglSwapBuffers_wrapper: swap #%d\n", g_egl_swap_count);
+   g_egl_swap_count++;
+   ok = eglSwapBuffers(g_egl_display, g_egl_surface);
++  perf_frame();
+   if (g_egl_swap_count <= 3 && debugPrintf_enabled())
+     debugPrintf("eglSwapBuffers_wrapper: swap #%d returned %d err=0x%x\n",
+                 g_egl_swap_count - 1, ok, eglGetError());
+@@ -1441,18 +1474,22 @@ int ANativeWindow_setBuffersGeometry_wrapper(void *window, int width, int height
+ }
+ 
+ // Emulated TLS (__emutls) - GCC ABI for thread_local variables.
+-// Control block layout (GCC ABI): { uint32 size, uint32 align, uint64 index, void *templ }
++// Control block layout (GCC ABI, 32 bytes): { size_t size, size_t align, size_t index, void *templ }
++// Reading size and align as 32-bit made align the index: every variable with
++// the same alignment shared one buffer, sized for whichever came first. A
++// 256-byte name written over a 1-byte guard damaged the heap next to it.
+ // Each thread gets a dynamically-growing array of TLS variable pointers,
+ // indexed by the control block's pre-assigned index field.
+ #include <pthread.h>
+ 
+ typedef struct
+ {
+-  unsigned int size;  // offset 0: size of the TLS variable
+-  unsigned int align; // offset 4: alignment (0 = default)
+-  uintptr_t index;    // offset 8: 1-based index into per-thread array
+-  void *templ;        // offset 16: initial value template (NULL = zero-init)
++  size_t size;     // offset 0: size of the TLS variable
++  size_t align;    // offset 8: alignment
++  uintptr_t index; // offset 16: 1-based index into the per-thread array, 0 = not assigned
++  void *templ;     // offset 24: initial value template (NULL = zero-init)
+ } __emutls_control;
++_Static_assert(sizeof(__emutls_control) == 32, "emutls control block");
+ 
+ typedef struct
+ {
+@@ -2744,8 +2781,6 @@ void update_imports(void)
+       f->func = (uintptr_t)&glDrawElements;
+     if ((f = so_find_import(dynlib_functions, dynlib_numfunctions, "glCreateShader")))
+       f->func = (uintptr_t)&glCreateShader;
+-    if ((f = so_find_import(dynlib_functions, dynlib_numfunctions, "glShaderSource")))
+-      f->func = (uintptr_t)&glShaderSource;
+     // glDrawArrays is listed twice in the table
+     for (size_t i = 0; i < dynlib_numfunctions; i++)
+       if (!strcmp(dynlib_functions[i].symbol, "glDrawArrays"))
+diff --git a/source/main.c b/source/main.c
+index ed3dd78..60aaf25 100644
+--- a/source/main.c
++++ b/source/main.c
+@@ -19,6 +19,9 @@
+ #include "hooks.h"
+ #include "imports.h"
+ #include "zip_fs.h"
++#include "perf.h"
++#include "nsp.h"
++#include "movie_patch.h"
+ 
+ // libnx defaults to 8 MiB of nvidia transfer memory; Mesa/Nouveau ran out of it
+ // during area transitions (LibnxNvidiaError_SharedMemoryTooSmall, black screens)
+@@ -116,7 +119,7 @@ static void check_syscalls(void)
+   if (!envIsSyscallHinted(0x73))
+     fatal_error("svcSetProcessMemoryPermission is unavailable.");
+   if (envGetOwnProcessHandle() == INVALID_HANDLE)
+-    fatal_error("Own process handle is unavailable.\nTitle Takeover required:\n1. Hold R while launching an installed game\n2. Select bully_nx.nro from Hbmenu");
++    fatal_error("Own process handle is unavailable.\nTitle Takeover required:\n1. Hold R while launching an installed game\n2. Select bully_nx.nro from Hbmenu\n(%x %x %x %x nso %d)", nsp_rc[0], nsp_rc[1], nsp_rc[2], nsp_rc[3], envIsNso());
+ }
+ 
+ static void set_screen_size(int w, int h)
+@@ -141,6 +144,8 @@ int main(void)
+ {
+   int compat_delay_ms = 0;
+ 
++  nsp_init();
++
+   // try to read the config file and create one with default values if it's missing
+   if (read_config(CONFIG_NAME) < 0)
+     write_config(CONFIG_NAME);
+@@ -164,6 +169,8 @@ int main(void)
+   // calculate actual screen size
+   set_screen_size(config.screen_width, config.screen_height);
+ 
++  perf_start();
++
+   debugPrintf("heap size = %zu KB\n", heap_newlib_size / 1024);
+   debugPrintf(" lib base = %p\n", heap_so_base);
+   debugPrintf("  lib max = %zu KB\n", heap_so_limit / 1024);
+@@ -187,7 +194,7 @@ int main(void)
+   patch_openal();
+   // patch_opengl();
+   patch_game();
+-  // patch_movie();
++  patch_movie();
+ 
+   // can't set it in the initializer because it's not constant
+   stderr_fake = stderr;
+diff --git a/source/movie_patch.c b/source/movie_patch.c
+index e2188b9..2ac5846 100644
+--- a/source/movie_patch.c
++++ b/source/movie_patch.c
+@@ -1,39 +1,619 @@
+-/* movie_patch.c -- Video playback for movies (STUBS for Switch)
++/* movie_patch.c -- Video playback for OS_Movie* (ffmpeg software decode)
+  *
+- * Copyright (C) 2026 givethesourceplox, Andy Nguyen
++ * The Android build plays movies through a Java MediaPlayer overlay. Here the
++ * file is decoded on a worker thread (libavformat/libavcodec, H.264 + AAC),
++ * audio is streamed through OpenAL, and the video frame is drawn over the
++ * game's framebuffer just before eglSwapBuffers.
++ *
++ * Copyright (C) 2026 givethesourceplox, Andy Nguyen, irolup
+  *
+  * This software may be modified and distributed under the terms
+  * of the MIT license.  See the LICENSE file for details.
+  */
+ 
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
++#include <pthread.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <EGL/egl.h>
++#include <GLES2/gl2.h>
++#include <AL/al.h>
++#include <AL/alc.h>
++
++#include <libavformat/avformat.h>
++#include <libavcodec/avcodec.h>
++#include <libswresample/swresample.h>
++#include <libavutil/channel_layout.h>
++#include <libavutil/opt.h>
+ 
+ #include "main.h"
+ #include "config.h"
+ #include "so_util.h"
++#include "nsp.h"
++#include <switch.h>
++
++extern EGLDisplay g_egl_display;
++extern EGLSurface g_egl_surface;
++extern EGLContext g_egl_context;
++extern EGLBoolean eglSwapBuffers_wrapper(EGLDisplay dpy, EGLSurface surface);
++extern EGLBoolean eglMakeCurrent_wrapper(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx);
+ 
+-int OS_MoviePlay(const char *file, int a2, int a3, float a4) {
+-  debugPrintf("OS_MoviePlay stubbed! File: %s\n", file);
+-  return 0;
++#define SLOTS 24    // 0.8 s of video, ~33 MB while a movie plays
++#define AL_BUFS 48  // 1 s of audio (1024 samples each)
++#define AHEAD_S 0.7 // how far the decoder runs ahead of the clock
++
++typedef struct {
++  uint8_t *p[3];
++  double pts;
++  int valid;
++} slot_t;
++
++static struct {
++  pthread_mutex_t mu;
++  pthread_t thr;
++  int thr_started;
++  volatile int active;    // movie is playing (visible to the game)
++  volatile int stop_req;
++  volatile int decoder_done;
++  volatile int clock_started;
++  struct timespec t0;
++  float volume;
++  int w, h;               // video size
++  slot_t ring[SLOTS];
++  int head, count;        // ring read index and fill
++  // renderer-side state (GL thread)
++  int have_frame;
++  GLuint tex[3], prog, vbo;
++  GLint u_tex[3];
++  int tex_w, tex_h;
++  int shown, dropped, audio_restarts;
++  char path[512];
++} M = {.mu = PTHREAD_MUTEX_INITIALIZER};
++
++static double now_s(void) {
++  struct timespec t;
++  clock_gettime(CLOCK_MONOTONIC, &t);
++  return t.tv_sec + t.tv_nsec / 1e9;
+ }
+ 
+-void OS_MovieStop(void) {
++static double clock_s(void) {
++  if (!M.clock_started) return 0.0;
++  return now_s() - (M.t0.tv_sec + M.t0.tv_nsec / 1e9);
+ }
+ 
+-int OS_MovieIsPlaying(int *loops) {
+-  return 0; // Not playing
++static void start_clock(void) {
++  if (!M.clock_started) {
++    clock_gettime(CLOCK_MONOTONIC, &M.t0);
++    M.clock_started = 1;
++  }
++}
++
++/* ---------------------------------------------------------------- decoder */
++
++static void free_ring(void) {
++  for (int i = 0; i < SLOTS; i++) {
++    for (int k = 0; k < 3; k++) { free(M.ring[i].p[k]); M.ring[i].p[k] = NULL; }
++    M.ring[i].valid = 0;
++  }
++  M.head = M.count = 0;
++}
++
++static void push_frame(const AVFrame *f, double pts) {
++  while (!M.stop_req) {
++    pthread_mutex_lock(&M.mu);
++    if (M.count < SLOTS) {
++      slot_t *s = &M.ring[(M.head + M.count) % SLOTS];
++      int w = f->width, h = f->height;
++      int pw[3] = {w, (w + 1) / 2, (w + 1) / 2};
++      int ph[3] = {h, (h + 1) / 2, (h + 1) / 2};
++      for (int k = 0; k < 3; k++) {
++        if (!s->p[k]) s->p[k] = malloc((size_t)pw[k] * ph[k]);
++        for (int y = 0; y < ph[k]; y++)
++          memcpy(s->p[k] + (size_t)y * pw[k], f->data[k] + (size_t)y * f->linesize[k], pw[k]);
++      }
++      s->pts = pts;
++      s->valid = 1;
++      M.count++;
++      pthread_mutex_unlock(&M.mu);
++      return;
++    }
++    pthread_mutex_unlock(&M.mu);
++    usleep(4000);
++  }
++}
++
++static void al_feed(ALuint src, ALuint *pool, int *npool, const int16_t *pcm, int frames, int rate,
++                    int *queued, double pts) {
++  ALint done = 0;
++  alGetSourcei(src, AL_BUFFERS_PROCESSED, &done);
++  while (done-- > 0) {
++    ALuint b;
++    alSourceUnqueueBuffers(src, 1, &b);
++    pool[(*npool)++] = b;
++    (*queued)--;
++  }
++  while (*npool == 0 && !M.stop_req) {
++    usleep(4000);
++    alGetSourcei(src, AL_BUFFERS_PROCESSED, &done);
++    while (done-- > 0) {
++      ALuint b;
++      alSourceUnqueueBuffers(src, 1, &b);
++      pool[(*npool)++] = b;
++      (*queued)--;
++    }
++  }
++  if (M.stop_req) return;
++  // A source that ran dry is STOPPED, and buffers queued on a stopped source
++  // count as already played: the queue would never reach 3 again and the movie
++  // would stay silent. Rewind it, and skip what is late to stay in sync.
++  ALint was = 0;
++  alGetSourcei(src, AL_SOURCE_STATE, &was);
++  if (was == AL_STOPPED) {
++    alGetSourcei(src, AL_BUFFERS_PROCESSED, &done);
++    while (done-- > 0) {
++      ALuint old;
++      alSourceUnqueueBuffers(src, 1, &old);
++      pool[(*npool)++] = old;
++      (*queued)--;
++    }
++    alSourceRewind(src);
++    M.audio_restarts++;
++  }
++  if (was != AL_PLAYING && M.clock_started && pts < clock_s() - 0.02) return;
++  ALuint b = pool[--(*npool)];
++  alBufferData(b, AL_FORMAT_STEREO16, pcm, frames * 2 * (int)sizeof(int16_t), rate);
++  alSourceQueueBuffers(src, 1, &b);
++  (*queued)++;
++  ALint st;
++  alGetSourcei(src, AL_SOURCE_STATE, &st);
++  if (st != AL_PLAYING && *queued >= 3) {
++    alSourcePlay(src);
++    start_clock();
++  }
++}
++
++static void *decoder_thread(void *arg) {
++  (void)arg;
++  // core 2: the render thread (1) and the game (0) keep theirs
++  svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0x7);
++  AVFormatContext *fmt = NULL;
++  AVCodecContext *vc = NULL, *ac = NULL;
++  SwrContext *swr = NULL;
++  AVPacket *pkt = av_packet_alloc();
++  AVFrame *fr = av_frame_alloc();
++  int vi = -1, ai = -1;
++  ALuint src = 0, pool[AL_BUFS];
++  int npool = 0, queued = 0, have_al = 0;
++  int16_t *pcm = NULL;
++  int pcm_cap = 0;
++
++  // "file:": without it FFmpeg takes "romfs:" for a protocol, like "http:"
++  char url[sizeof(M.path) + 8];
++  snprintf(url, sizeof(url), "file:%s", M.path);
++  if (avformat_open_input(&fmt, url, NULL, NULL) < 0 || avformat_find_stream_info(fmt, NULL) < 0) {
++    debugPrintf("movie: cannot open %s\n", M.path);
++    goto out;
++  }
++  vi = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
++  ai = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
++  if (vi < 0) goto out;
++
++  {
++    const AVCodec *c = avcodec_find_decoder(fmt->streams[vi]->codecpar->codec_id);
++    vc = avcodec_alloc_context3(c);
++    avcodec_parameters_to_context(vc, fmt->streams[vi]->codecpar);
++    vc->thread_count = 1;
++    if (avcodec_open2(vc, c, NULL) < 0) goto out;
++    M.w = vc->width;
++    M.h = vc->height;
++  }
++  if (ai >= 0 && alcGetCurrentContext()) {
++    const AVCodec *c = avcodec_find_decoder(fmt->streams[ai]->codecpar->codec_id);
++    ac = avcodec_alloc_context3(c);
++    avcodec_parameters_to_context(ac, fmt->streams[ai]->codecpar);
++    if (avcodec_open2(ac, c, NULL) == 0) {
++      AVChannelLayout out_l = AV_CHANNEL_LAYOUT_STEREO;
++      if (swr_alloc_set_opts2(&swr, &out_l, AV_SAMPLE_FMT_S16, ac->sample_rate, &ac->ch_layout,
++                              ac->sample_fmt, ac->sample_rate, 0, NULL) == 0 && swr_init(swr) == 0) {
++        alGenSources(1, &src);
++        alGenBuffers(AL_BUFS, pool);
++        npool = AL_BUFS;
++        alSourcef(src, AL_GAIN, M.volume);
++        have_al = 1;
++      }
++    }
++  }
++  debugPrintf("movie: playing %s (%dx%d, audio=%d)\n", M.path, M.w, M.h, have_al);
++
++  while (!M.stop_req && av_read_frame(fmt, pkt) >= 0) {
++    AVStream *st = fmt->streams[pkt->stream_index];
++    double pt = pkt->pts != AV_NOPTS_VALUE ? pkt->pts * av_q2d(st->time_base) : 0;
++#ifdef MOVIE_TEST_STALL
++    static int stalled;
++    if (!stalled && pt > 20) { stalled = 1; debugPrintf("movie: TEST stall\n"); usleep(3000000); }
++#endif
++    // don't run more than AHEAD_S ahead of the playback clock
++    while (!M.stop_req && M.clock_started && pt - clock_s() > AHEAD_S) usleep(5000);
++
++    if (pkt->stream_index == vi) {
++      if (avcodec_send_packet(vc, pkt) >= 0) {
++        while (!M.stop_req && avcodec_receive_frame(vc, fr) >= 0) {
++          double pts = fr->best_effort_timestamp != AV_NOPTS_VALUE
++                           ? fr->best_effort_timestamp * av_q2d(fmt->streams[vi]->time_base) : 0;
++          if (fr->format == AV_PIX_FMT_YUV420P || fr->format == AV_PIX_FMT_YUVJ420P)
++            push_frame(fr, pts);
++          if (!have_al) start_clock();
++        }
++      }
++    } else if (have_al && pkt->stream_index == ai) {
++      if (avcodec_send_packet(ac, pkt) >= 0) {
++        while (!M.stop_req && avcodec_receive_frame(ac, fr) >= 0) {
++          int max = swr_get_out_samples(swr, fr->nb_samples);
++          if (max > pcm_cap) {
++            pcm = realloc(pcm, (size_t)max * 2 * sizeof(int16_t));
++            pcm_cap = max;
++          }
++          uint8_t *o[1] = {(uint8_t *)pcm};
++          int n = swr_convert(swr, o, max, (const uint8_t **)fr->extended_data, fr->nb_samples);
++          if (n > 0) {
++            const double apts = fr->best_effort_timestamp != AV_NOPTS_VALUE
++                                    ? fr->best_effort_timestamp * av_q2d(st->time_base) : pt;
++            al_feed(src, pool, &npool, pcm, n, ac->sample_rate, &queued, apts);
++          }
++        }
++      }
++    }
++    av_packet_unref(pkt);
++  }
++
++  if (have_al) {
++    ALint end = 0;
++    alGetSourcei(src, AL_SOURCE_STATE, &end);
++    debugPrintf("movie: audio %s when decoding ended\n", end == AL_PLAYING ? "playing" : "NOT playing");
++  }
++  // drain: let the audio queue play out
++  if (have_al && !M.stop_req) {
++    ALint st;
++    do {
++      usleep(10000);
++      alGetSourcei(src, AL_SOURCE_STATE, &st);
++    } while (!M.stop_req && st == AL_PLAYING);
++  }
++
++out:
++  if (have_al) {
++    alSourceStop(src);
++    alSourcei(src, AL_BUFFER, 0);
++    alDeleteSources(1, &src);
++    alDeleteBuffers(AL_BUFS, pool);
++  }
++  free(pcm);
++  swr_free(&swr);
++  avcodec_free_context(&vc);
++  avcodec_free_context(&ac);
++  avformat_close_input(&fmt);
++  av_frame_free(&fr);
++  av_packet_free(&pkt);
++  M.decoder_done = 1;
++  return NULL;
++}
++
++/* ------------------------------------------------------------ GL drawing */
++
++static const char *VS =
++    "attribute vec2 p; varying highp vec2 uv;\n"
++    "void main(){ uv = vec2(p.x*0.5+0.5, 0.5-p.y*0.5); gl_Position = vec4(p,0.0,1.0); }\n";
++static const char *FS =
++    "precision highp float; varying highp vec2 uv;\n"
++    "uniform sampler2D ty, tu, tv;\n"
++    "void main(){\n"
++    "  float y = (texture2D(ty,uv).r - 0.0627451) * 1.1643836;\n"
++    "  float u = texture2D(tu,uv).r - 0.5;\n"
++    "  float v = texture2D(tv,uv).r - 0.5;\n"
++    "  gl_FragColor = vec4(y + 1.7927*v, y - 0.2132*u - 0.5329*v, y + 2.1124*u, 1.0);\n"
++    "}\n";
++
++static GLuint compile(GLenum type, const char *src) {
++  GLuint s = glCreateShader(type);
++  glShaderSource(s, 1, &src, NULL);
++  glCompileShader(s);
++  GLint ok = 0;
++  glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
++  if (!ok) {
++    char log[256];
++    glGetShaderInfoLog(s, sizeof(log), NULL, log);
++    debugPrintf("movie: shader error: %s\n", log);
++  }
++  return s;
++}
++
++static void gl_init(void) {
++  GLuint vs = compile(GL_VERTEX_SHADER, VS), fs = compile(GL_FRAGMENT_SHADER, FS);
++  M.prog = glCreateProgram();
++  glAttachShader(M.prog, vs);
++  glAttachShader(M.prog, fs);
++  glBindAttribLocation(M.prog, 0, "p");
++  glLinkProgram(M.prog);
++  M.u_tex[0] = glGetUniformLocation(M.prog, "ty");
++  M.u_tex[1] = glGetUniformLocation(M.prog, "tu");
++  M.u_tex[2] = glGetUniformLocation(M.prog, "tv");
++  glGenTextures(3, M.tex);
++  glGenBuffers(1, &M.vbo);
++  static const float quad[8] = {-1, -1, 1, -1, -1, 1, 1, 1};
++  GLint old;
++  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &old);
++  glBindBuffer(GL_ARRAY_BUFFER, M.vbo);
++  glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
++  glBindBuffer(GL_ARRAY_BUFFER, old);
+ }
+ 
+-void OS_MovieSetSkippable(void) {
++static void gl_free(void) {
++  if (!M.prog) return;
++  glDeleteProgram(M.prog);
++  glDeleteTextures(3, M.tex);
++  glDeleteBuffers(1, &M.vbo);
++  M.prog = 0;
++  M.tex_w = M.tex_h = 0;
+ }
+ 
++// Pull the frame that is due and draw it. Called on the thread that owns the GL context.
++static void movie_present(void) {
++  static double last;
++  if (!M.active) return;
++
++  // HOME or sleep stops the audio but not the wall clock: take the gap out,
++  // or the picture jumps ahead of the sound
++  const double now = now_s();
++  if (M.clock_started && M.shown && now - last > 1.0) {
++    const double gap = now - last;
++    pthread_mutex_lock(&M.mu);
++    M.t0.tv_sec += (time_t)gap;
++    M.t0.tv_nsec += (long)((gap - (time_t)gap) * 1e9);
++    if (M.t0.tv_nsec >= 1000000000L) {
++      M.t0.tv_nsec -= 1000000000L;
++      M.t0.tv_sec++;
++    }
++    pthread_mutex_unlock(&M.mu);
++    debugPrintf("movie: resumed after %.1f s\n", gap);
++  }
++  last = now;
++
++  if (!M.prog) gl_init();
++
++  // pick the newest frame whose time has come; the lock is held until it is
++  // uploaded so the decoder cannot reuse the slot underneath us
++  slot_t *show = NULL;
++  pthread_mutex_lock(&M.mu);
++  double t = clock_s();
++  while (M.count > 0 && M.clock_started && M.ring[M.head].pts <= t) {
++    show = &M.ring[M.head];
++    M.head = (M.head + 1) % SLOTS;
++    M.count--;
++    // keep popping only while a newer frame is also due; the popped slot stays
++    // valid because the producer writes at (head+count), which we just passed
++    if (M.count == 0 || M.ring[M.head].pts > t) break;
++    M.dropped++;
++  }
++
++  // save GL state we touch
++  GLint prog, abuf, fbo, atex, vp[4], cmask[4];
++  GLint en0 = 0, a_buf = 0, a_size = 4, a_type = GL_FLOAT, a_norm = 0, a_stride = 0, unpack = 4;
++  GLvoid *a_ptr = NULL;
++  GLint tb[3];
++  GLboolean sc = glIsEnabled(GL_SCISSOR_TEST), bl = glIsEnabled(GL_BLEND), dt = glIsEnabled(GL_DEPTH_TEST),
++            cf = glIsEnabled(GL_CULL_FACE), st = glIsEnabled(GL_STENCIL_TEST), di = glIsEnabled(GL_DITHER);
++  glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
++  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abuf);
++  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
++  glGetIntegerv(GL_ACTIVE_TEXTURE, &atex);
++  glGetIntegerv(GL_VIEWPORT, vp);
++  glGetIntegerv(GL_COLOR_WRITEMASK, cmask);
++  glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpack);
++  glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en0);
++  glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &a_buf);
++  glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_SIZE, &a_size);
++  glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_TYPE, &a_type);
++  glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &a_norm);
++  glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &a_stride);
++  glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &a_ptr);
++  for (int i = 0; i < 3; i++) {
++    glActiveTexture(GL_TEXTURE0 + i);
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tb[i]);
++  }
++
++  EGLint sw = 1920, sh = 1080;
++  eglQuerySurface(g_egl_display, g_egl_surface, EGL_WIDTH, &sw);
++  eglQuerySurface(g_egl_display, g_egl_surface, EGL_HEIGHT, &sh);
++
++  glBindFramebuffer(GL_FRAMEBUFFER, 0);
++  glDisable(GL_SCISSOR_TEST);
++  glDisable(GL_BLEND);
++  glDisable(GL_DEPTH_TEST);
++  glDisable(GL_CULL_FACE);
++  glDisable(GL_STENCIL_TEST);
++  glDisable(GL_DITHER);
++  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++  glViewport(0, 0, sw, sh);
++  glClearColor(0, 0, 0, 1);
++  glClear(GL_COLOR_BUFFER_BIT);
++
++  if (show && show->valid) {
++    int w = M.w, h = M.h, pw[3] = {w, (w + 1) / 2, (w + 1) / 2}, ph[3] = {h, (h + 1) / 2, (h + 1) / 2};
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++    for (int i = 0; i < 3; i++) {
++      glActiveTexture(GL_TEXTURE0 + i);
++      glBindTexture(GL_TEXTURE_2D, M.tex[i]);
++      if (M.tex_w != w || M.tex_h != h) {
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, pw[i], ph[i], 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, NULL);
++      }
++      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, pw[i], ph[i], GL_LUMINANCE, GL_UNSIGNED_BYTE, show->p[i]);
++    }
++    M.tex_w = w;
++    M.tex_h = h;
++    M.have_frame = 1;
++    M.shown++;
++  }
++  pthread_mutex_unlock(&M.mu);
++
++  if (M.have_frame && M.w > 0 && M.h > 0) {
++    // letterbox to keep the aspect ratio
++    int vw = sw, vh = sw * M.h / M.w;
++    if (vh > sh) { vh = sh; vw = sh * M.w / M.h; }
++    glViewport((sw - vw) / 2, (sh - vh) / 2, vw, vh);
++    glUseProgram(M.prog);
++    for (int i = 0; i < 3; i++) {
++      glActiveTexture(GL_TEXTURE0 + i);
++      glBindTexture(GL_TEXTURE_2D, M.tex[i]);
++      glUniform1i(M.u_tex[i], i);
++    }
++    glBindBuffer(GL_ARRAY_BUFFER, M.vbo);
++    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void *)0);
++    glEnableVertexAttribArray(0);
++    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++  }
++
++  // restore
++  glBindBuffer(GL_ARRAY_BUFFER, a_buf);
++  glVertexAttribPointer(0, a_size, a_type, a_norm, a_stride, a_ptr);
++  if (en0) glEnableVertexAttribArray(0); else glDisableVertexAttribArray(0);
++  glBindBuffer(GL_ARRAY_BUFFER, abuf);
++  glUseProgram(prog);
++  for (int i = 0; i < 3; i++) {
++    glActiveTexture(GL_TEXTURE0 + i);
++    glBindTexture(GL_TEXTURE_2D, tb[i]);
++  }
++  glActiveTexture(atex);
++  glPixelStorei(GL_UNPACK_ALIGNMENT, unpack);
++  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++  glViewport(vp[0], vp[1], vp[2], vp[3]);
++  glColorMask(cmask[0], cmask[1], cmask[2], cmask[3]);
++  if (sc) glEnable(GL_SCISSOR_TEST);
++  if (bl) glEnable(GL_BLEND);
++  if (dt) glEnable(GL_DEPTH_TEST);
++  if (cf) glEnable(GL_CULL_FACE);
++  if (st) glEnable(GL_STENCIL_TEST);
++  if (di) glEnable(GL_DITHER);
++
++  // end of stream: decoder finished and nothing left to show
++  if (M.decoder_done) {
++    pthread_mutex_lock(&M.mu);
++    int left = M.count;
++    pthread_mutex_unlock(&M.mu);
++    if (left == 0) {
++      M.active = 0;
++      gl_free();
++    }
++  }
++}
++
++// Called from eglSwapBuffers_wrapper right before the real swap.
+ void movie_draw_frame(void) {
++  if (M.active) movie_present();
++}
++
++int movie_is_active(void) { return M.active; }
++
++/* ------------------------------------------------------------- game API */
++
++static void movie_stop_internal(void) {
++  if (M.thr_started) {
++    M.stop_req = 1;
++    pthread_join(M.thr, NULL);
++    M.thr_started = 0;
++    debugPrintf("movie: ended at %.1f s, %d frames shown, %d dropped, %d audio restarts\n", clock_s(), M.shown, M.dropped, M.audio_restarts);
++  }
++  M.active = 0;
++  M.stop_req = 0;
++  free_ring();
++}
++
++// The game asks for its skip button in its video loop, but nothing refreshes
++// the gamepad there, so read the pad here. A, B or + skips.
++static PadState s_pad;
++static int skip_pressed(void) {
++  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; // polled from two threads
++  pthread_mutex_lock(&mu);
++  padUpdate(&s_pad);
++  const int skip = (padGetButtonsDown(&s_pad) & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_Plus)) != 0;
++  pthread_mutex_unlock(&mu);
++  return skip;
++}
++
++static int movie_start(const char *file, float volume) {
++  movie_stop_internal();
++  const char *base = strrchr(file, '/');
++  base = base ? base + 1 : file;
++  // FFmpeg opens the file by itself, past the fopen wrap: give it the real path
++  snprintf(M.path, sizeof(M.path), "romfs:/assets/movies/%s", base);
++  if (!nsp_has_romfs() || access(M.path, R_OK) != 0)
++    snprintf(M.path, sizeof(M.path), "assets/movies/%s", base);
++  if (access(M.path, R_OK) != 0) {
++    debugPrintf("movie: %s not found (copy assets/movies from the APK); skipping\n", M.path);
++    return 0;
++  }
++  padInitializeAny(&s_pad);
++  padUpdate(&s_pad); // a button already held does not skip
++  M.volume = volume > 0 ? volume : 1.0f;
++  M.decoder_done = 0;
++  M.clock_started = 0;
++  M.have_frame = 0;
++  M.shown = M.dropped = M.audio_restarts = 0;
++  M.w = M.h = 0;
++  M.active = 1;
++  if (pthread_create(&M.thr, NULL, decoder_thread, NULL) != 0) {
++    M.active = 0;
++    return 0;
++  }
++  M.thr_started = 1;
++  return 1;
++}
++
++int OS_MoviePlay(const char *file, int a2, int a3, float volume) {
++  debugPrintf("OS_MoviePlay(%s)\n", file);
++  return movie_start(file, volume);
++}
++
++int OS_MoviePlayinWindow(const char *file, int x, int y, int w, int h, int a6, int a7, float volume) {
++  debugPrintf("OS_MoviePlayinWindow(%s) -> fullscreen\n", file);
++  return movie_start(file, volume);
++}
++
++void OS_MovieStop(void) {
++  debugPrintf("OS_MovieStop\n");
++  movie_stop_internal();
++}
++
++// The game polls this in a loop on its own thread while the movie runs. In the
++// Android build the Java overlay does the drawing; here, if this thread owns
++// the GL context, draw and swap from here so the picture keeps updating.
++int OS_MovieIsPlaying(int *loops) {
++  (void)loops;
++  if (!M.active) return 0;
++  if (skip_pressed()) {
++    M.active = 0; // the game then calls OS_MovieStop
++    return 0;
++  }
++  if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
++    eglSwapBuffers_wrapper(g_egl_display, g_egl_surface);
++  } else if (eglMakeCurrent_wrapper(g_egl_display, g_egl_surface, g_egl_surface, g_egl_context)) {
++    // the game releases the context before playing a movie: take it for one
++    // draw+swap, then hand it back
++    eglSwapBuffers_wrapper(g_egl_display, g_egl_surface);
++    eglMakeCurrent_wrapper(g_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++  }
++  return M.active;
+ }
+ 
+ void patch_movie(void) {
+   hook_arm64(so_find_addr("_Z12OS_MoviePlayPKcbbf"), (uintptr_t)OS_MoviePlay);
+-  hook_arm64(so_find_addr("_Z20OS_MovieSetSkippableb"), (uintptr_t)OS_MovieSetSkippable);
++  hook_arm64(so_find_addr("_Z20OS_MoviePlayinWindowPKciiiibbf"), (uintptr_t)OS_MoviePlayinWindow);
+   hook_arm64(so_find_addr("_Z12OS_MovieStopv"), (uintptr_t)OS_MovieStop);
+   hook_arm64(so_find_addr("_Z17OS_MovieIsPlayingPi"), (uintptr_t)OS_MovieIsPlaying);
+ }

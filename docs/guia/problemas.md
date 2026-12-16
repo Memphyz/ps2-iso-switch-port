@@ -199,6 +199,12 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 | o alvo NSP falha com mensagem em português | falta o ELF, as chaves ou o hacBrewPack → siga a mensagem | [08](08-nsp.md#hacbrewpack) |
 | disco cheio de temporários do hacBrewPack | → `ninja -j1` | [08](08-nsp.md#nsp-completo-o-disco-dentro-do-pacote) |
 | saves não gravam no NSP | romfs é só leitura → pasta de dados no SD por argumento de `main` | [08](08-nsp.md#nsp-completo-o-disco-dentro-do-pacote) |
+| NSP de um so-loader (ou JIT) reclama que falta o process handle | quem o entrega a um NRO é o hbloader → `svcGetInfo(&h, 65001, INVALID_HANDLE, 0)`, do Atmosphère | [Bully](../jogos/bully/README.md#o-que-foi-preciso) |
+| um engasgo de 150 a 200 ms em intervalos exatos | o próprio log de diagnóstico gravando no cartão → juntar na memória e gravar raramente | [Bully](../jogos/bully/README.md#desempenho) |
+| so-loader: crash longe da causa, um texto do jogo vazio ou cortado no heap | bloco de controle do emutls lido com `size` e `align` de 32 bits; são `size_t` (32 bytes ao todo) → conferir a estrutura com `_Static_assert` | [Bully](../jogos/bully/README.md#o-que-foi-preciso) |
+| corrupção de heap sem saber quem escreve | deixar a página do dado só para leitura com `svcSetMemoryPermission`: o relatório de crash aponta quem escreve nela. Pode pegar uma escrita legítima na mesma página, então confirme lendo o código | [Bully](../jogos/bully/README.md#o-que-foi-preciso) |
+| efeito gráfico de jogo de Android some no Mesa, com erro GL `0x502` | `glDrawBuffers(1, {COLOR_ATTACHMENT1})` é proibido no OpenGL ES; os drivers de celular toleram → um framebuffer com essa textura no ponto 0. Para achar: registrar um quadro inteiro (alvo, programa, estado e `glGetError` a cada desenho) | [Bully](../jogos/bully/README.md#sombras) |
+| o FFmpeg não abre `romfs:/...` nem `sdmc:/...` | toma o prefixo por protocolo → `file:romfs:/...` | [Bully](../jogos/bully/README.md#o-que-foi-preciso) |
 | ícone padrão da libnx | sem `tools/art/` → `sh switch/tools/get_icons.sh` | [08](08-nsp.md#ícones) |
 | um launcher que encadeia NROs não abre nada no NSP | sem hbloader, `envHasNextLoad()` é falso → um título por jogo | [08](08-nsp.md#dois-formatos-para-quem-clona) |
 | `install` do agente: `0xe401`, SHA-256, NCZ | veja a tabela do agente | [12](12-agente.md#problemas-e-sintomas) |

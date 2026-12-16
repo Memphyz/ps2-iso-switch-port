@@ -145,3 +145,16 @@ O `--wrap=f` faz o linker mandar toda chamada a `f` vinda de **outro** arquivo o
 Para achar o nome mangled de uma função do jogo: `aarch64-none-elf-nm build/nx/<obj>.o | grep <nome>`.
 
 **Limite:** uma chamada dentro do mesmo arquivo objeto não passa pelo wrap. Confira com `nm` se a referência é indefinida (`U`) no objeto que chama.
+
+## Bibliotecas de Android (`switch/bully/`)
+
+Para um jogo com versão de Android arm64: um carregador (*so-loader*) executa a biblioteca original no lugar de recompilar.
+
+| Arquivo | O que faz | Serve para |
+|---|---|---|
+| `src/nsp.c` | num título instalado: process handle, pasta de trabalho no cartão, leitura do romfs antes do cartão | qualquer so-loader que vá virar NSP |
+| `src/perf.c` | mantém CPU, GPU e memória no clock pedido; registro de fps guardado na memória | genérico |
+| `src/movie_patch.c` | vídeo H.264 e AAC pelo FFmpeg, desenhado por cima do quadro do jogo (GLES2) e com som por OpenAL; do bully-nx2 | quase genérico: só os ganchos `OS_Movie*` são do Bully |
+| `tools/layers.py` | extrai bibliotecas prontas de camadas de uma imagem Docker, sem Docker | genérico |
+| `tools/make_packs.py`, `tools/cmp.py` | pacotes de dados do Bully a partir dos OBBs | Bully |
+| `bully-nx.patch` | mudanças no bully-NX 0.0.3 (toque, limite de fps, ganchos dos dois acima) | Bully |
