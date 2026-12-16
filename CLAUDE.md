@@ -21,6 +21,8 @@ Ports de jogos de PS2 recompilados estaticamente para rodar nativos no Nintendo 
 | `upstream/gow-native-pc` | submódulo (`3ee49ad`): pipeline do PC do God of War, patches do runtime. Roda numa cópia em `build/gow-pc`, nunca no submódulo |
 | `upstream/Tobiichi-Port` | submódulo (`471c831`, o commit do `engine/runtime.toml` do gow-native-pc): runtime PS2Recomp estendido e config do God of War |
 | `upstream/GoW2-nativo-PS2` | submódulo (`5145dad`): mapa de funções, config e overrides do God of War II |
+| `upstream/mcdub3-nx` | submódulo (`60d033e`): Midnight Club 3 de Xbox pelo xboxrecomp, já com camada de Switch |
+| `switch/mc3/` | scripts do Midnight Club 3: traduzir o disco, compilar o NRO e gerar o NSP |
 | `switch/gow/`, `switch/gow2/` | os projetos do God of War I e II, separados; o I está estável e só ganha build novo por desempenho medido |
 | `switch/cmake/deps.cmake` | bibliotecas do jogo nas versões do upstream; SDL3 da branch `switch-sdl-3.4` do devkitPro |
 | `switch/cmake/upstream.cmake` | lê do `CMakeLists.txt` do upstream a lista de fontes e os dados embutidos |

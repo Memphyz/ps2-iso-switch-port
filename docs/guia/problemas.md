@@ -125,6 +125,7 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 | o jogo não reage a nenhum botão; os 8 npads parecem um só | mesmo GUID e path `NULL` no SDL3 → `--wrap=SDL_GetJoystickPath` (`nx_joystick.c`) | [04](04-console.md#controles-sdl3-no-switch) |
 | A e B (X e Y) trocados | o `SOUTH` do SDL é o B do Switch → `SDL_AddGamepadMapping` | [04](04-console.md#controles-sdl3-no-switch) |
 | ataques e gatilhos em botões trocados no God of War, com o mapeamento do SDL certo | o runtime liga por padrão um layout de Devil May Cry 5 → `TOBIICHI_DMC5_CONTROLS=0`. Confira os botões até dentro do jogo, não só o mapeamento do SDL | [GoW](../jogos/god-of-war/README.md) |
+| ninguém comanda o jogo depois que o controle virtual do `nxagent` sai | a partida foi começada por ele, que era o jogador 2 → reabrir o jogo e usar `detach` | [Midnight Club 3](../jogos/midnight-club-3/README.md#controles-do-ps2) |
 | personagem mais lento na diagonal | stick redondo → `circle_to_square` | [04](04-console.md#controles-sdl3-no-switch) |
 | até 35 ms na thread principal lendo `GHClassic.controllers` **[GH]** | `stat` a cada 0,5 s → wrap de `ownsControllers` | [gh boot](../jogos/gh-classic/boot.md#controles) |
 
@@ -174,6 +175,12 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 | núcleo do host a 100% com raylib | `WaitTime` é spin no Switch → sem limitador, vsync ritma | [09](09-desempenho.md#pipeline-de-threads-com-filas-god-of-war-2026-12-12) |
 | `NX_THREAD_CORES` põe a thread errada no núcleo | thread do porte criada por `pthread` mudou a ordem → `side_thread.h` (libnx direto) | [09](09-desempenho.md#pipeline-de-threads-com-filas-god-of-war-2026-12-12) |
 | o jogo de teste fecha sozinho aos ~15 s | watchdog do cenário (8 s sem consulta à UI) → `GHC_BENCH` | [09](09-desempenho.md#banco-de-testes-com-cenário) |
+| crash `exception 0x101` em endereço estranho logo depois de o Mesa criar uma thread (glthread) | o newlib devolve `thrd_success` = 4 e o Mesa espera 0: ele libera a fila em uso → `--wrap=thrd_create` | [09](09-desempenho.md#o-driver-do-mesa-numa-thread-própria-midnight-club-3-2026-12-16) |
+| travada de 0,5 a 0,9 s quando entram muitas texturas, no switch-mesa | o nouveau cria e apaga um buffer por nível de textura → depósito de buffers (`nx_bo.c`) | [09](09-desempenho.md#travada-ao-enviar-texturas-no-nouveau) |
+| jogo para no carregamento depois de trocar a `util_queue` do Mesa; a thread do driver fica em `cnd_wait` | trabalho submetido com `job` nulo é pulado → passe um ponteiro qualquer | [09](09-desempenho.md#a-fila-da-glthread-do-mesa-201-midnight-club-3-2026-12-16) |
+| `[PB] FLIP_STALL: no flip retired in 250 ms` e uma travada de 0,28 s sem textura nem shader (xboxrecomp) | um aviso de quadro terminado se perde → `flip-stall.patch` espera 75 ms | [ficha](../jogos/midnight-club-3/README.md#segunda-build-de-desempenho-2026-12-16) |
+| `svcArbitrateLock` alto no perfil da thread do jogo, num runtime com lock global | cada troca do lock acorda todas as threads → acordar só o próximo | [09](09-desempenho.md#lock-global-do-guest-acordar-só-o-próximo-xboxrecomp-2026-12-16) |
+| otimização sem efeito no fps, numa cena que já está no teto | prender a CPU em 1020 MHz e comparar a mesma cena parada | [09](09-desempenho.md#comparar-numa-cena-que-já-bate-no-teto) |
 
 ## NSP e instalação
 

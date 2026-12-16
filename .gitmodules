@@ -10,3 +10,6 @@
 [submodule "upstream/GoW2-nativo-PS2"]
 	path = upstream/GoW2-nativo-PS2
 	url = https://github.com/cxldsakeb/GoW2-nativo-PS2.git
+[submodule "upstream/mcdub3-nx"]
+	path = upstream/mcdub3-nx
+	url = https://github.com/laureladastra/mcdub3-nx

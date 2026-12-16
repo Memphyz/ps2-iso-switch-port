@@ -1,0 +1,218 @@
+--- a/nv2a_gl.c
++++ b/nv2a_gl.c
+@@ -247,14 +247,16 @@
+     GLsync fence[RING_SEGS];    /* per quarter: the GPU's last use of it */
+     int seg;                    /* the quarter being filled */
+ } GlRing;
+-static GlRing s_vring = { 0, GL_ARRAY_BUFFER, 16 << 20, 0 };
+-static GlRing s_iring = { 0, GL_ELEMENT_ARRAY_BUFFER, 4 << 20, 0 };
++static GlRing s_vring = { 0, GL_ARRAY_BUFFER, 64 << 20, 0 };
++static GlRing s_iring = { 0, GL_ELEMENT_ARRAY_BUFFER, 16 << 20, 0 };
+ /* Transform constants in a uniform buffer (RECOMP_GL_CUBO=1, gl_vsh.c): a
+  * uniform array's change makes Mesa copy the program's whole block (3 KB
+  * for c[192]) into its command stream, ~270 times a Remix rain frame on the
+  * Switch. Streamed here instead, one range bound at binding 1 by every
+  * program, re-sent only when the executor's constants change. */
+-static GlRing s_uring = { 0, GL_UNIFORM_BUFFER, 4 << 20, 0 };
++/* Switch: all three four times upstream's size. Each quarter left makes a
++ * fence, and a fence waits for the driver's thread to catch up. */
++static GlRing s_uring = { 0, GL_UNIFORM_BUFFER, 16 << 20, 0 };
+ static int s_cubo_on;
+ static GLint s_ubo_align = 256;
+ static int s_cubo_valid;
+@@ -807,6 +809,7 @@
+ 
+ typedef struct {
+     uint32_t va, color, w, h, pitch, hash, bytes;
++    uint32_t part[4];                   /* bytes_hash_part of each quarter */
+     GLuint   tex;
+     uint32_t used, checked;
+     uint32_t levels;                    /* mip levels the title gave it */
+@@ -895,6 +898,24 @@
+     return (h ^ i) * 16777619u;
+ }
+ 
++/* Switch: a quarter of bytes_hash's words, the part-th. Each is a cache miss,
++ * and 256 a texture a frame were 3.7 ms of a race frame. A frame checks one
++ * quarter: new content shows at once, a change of a few words within four. */
++static uint32_t bytes_hash_part(uint32_t va, uint32_t bytes, uint32_t part)
++{
++    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset() + va;
++    uint32_t h = 2166136261u ^ bytes, step = bytes / 256, i;
++
++    if (step < 4) step = 4;
++    step &= ~3u;
++    for (i = part * step; i + 4 <= bytes; i += step * 4) {
++        uint32_t w;
++        memcpy(&w, mem + i, 4);
++        h = (h ^ w) * 16777619u;
++    }
++    return h;
++}
++
+ /* Every byte, for images the CPU rewrites in place. The sampled hash above
+  * looks at 256 words: in a 640x480 A8R8G8B8 movie frame that is one pixel
+  * every 4800 bytes, so a change between samples -- the last letter of a
+@@ -903,16 +924,21 @@
+ static uint32_t bytes_hash_full(uint32_t va, uint32_t bytes)
+ {
+     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset() + va;
+-    uint64_t h0 = 1469598103934665603ull ^ bytes, h1 = 0x9E3779B97F4A7C15ull;
+-    uint32_t i;
++    uint64_t h0, h1;
++    uint32_t i, a = bytes, b = ~bytes, c = 0x9E3779B9u, d = 0x7F4A7C15u;
+ 
+-    for (i = 0; i + 16 <= bytes; i += 16) {     /* two chains: twice the speed */
+-        uint64_t a, b;
+-        memcpy(&a, mem + i, 8);
+-        memcpy(&b, mem + i + 8, 8);
+-        h0 = (h0 ^ a) * 1099511628211ull;
+-        h1 = (h1 ^ b) * 0xBF58476D1CE4E5B9ull;
+-    }
++    /* Switch: the CPU's CRC instructions, four chains side by side. */
++    for (i = 0; i + 32 <= bytes; i += 32) {
++        uint64_t w[4];
++        memcpy(w, mem + i, 32);
++        a = __builtin_aarch64_crc32cx(a, w[0]);
++        b = __builtin_aarch64_crc32cx(b, w[1]);
++        c = __builtin_aarch64_crc32cx(c, w[2]);
++        d = __builtin_aarch64_crc32cx(d, w[3]);
++    }
++    h0 = ((uint64_t)a << 32 | b) * 1099511628211ull;
++    h1 = ((uint64_t)c << 32 | d) * 0xBF58476D1CE4E5B9ull;
++    h1 ^= h1 >> 32;
+     for (; i < bytes; i++)
+         h0 = (h0 ^ mem[i]) * 1099511628211ull;
+     h0 ^= h1 * 31u;
+@@ -1303,6 +1329,13 @@
+         t->used = s_frame;
+         return tex_done(t);
+     }
++    if (t && !t->rewrites && tex_size_from_format(color) && color != 0x0B) {
++        if (t->part[s_frame & 3] == bytes_hash_part(va, tex_own_bytes(color, w, h, pitch, levels),
++                                                    s_frame & 3)) {
++            t->used = t->checked = s_frame;
++            return tex_done(t);
++        }
++    }
+     /* Linear images (movies, UI, CPU-drawn) in full; swizzled ones, mostly
+      * static game textures, sampled -- in full once they have changed. */
+     hash = tex_size_from_format(color) && !(t && t->rewrites)
+@@ -1363,6 +1396,9 @@
+     }
+     t->va = va; t->color = color; t->w = w; t->h = h; t->pitch = pitch;
+     t->hash = hash; t->used = t->checked = s_frame;
++    if (tex_size_from_format(color))
++        for (i = 0; i < 4; i++)
++            t->part[i] = bytes_hash_part(va, tex_own_bytes(color, w, h, pitch, levels), i);
+     s_new_obj = 1;
+     s_hz_fmt[color & 63]++;
+     if (s_trace)
+@@ -6966,9 +7002,12 @@
+ static int s_q_on;
+ static uint8_t *s_q;
+ static size_t s_q_head, s_q_tail;               /* bytes written / read, ever */
+-static int s_q_consumer_waits, s_q_producer_waits, s_q_flips;
+-static pthread_mutex_t s_q_lock = PTHREAD_MUTEX_INITIALIZER;
+-static pthread_cond_t s_q_cv = PTHREAD_COND_INITIALIZER;
++static int s_q_flips;
++/* Switch: each side sleeps on a word of its own (switch/mc3/src/nx_gil.c). With
++ * upstream's mutex and condition the two threads met at the lock at almost
++ * every draw. */
++#include "nx_gil.h"
++static nx_gil_slot s_q_filled, s_q_room;
+ static uint64_t s_q_dropped;
+ /* For the perf report: time the GL thread sat with an empty queue, and the
+  * executor was held back (queue full, or two flips queued). ns. */
+@@ -6989,14 +7028,15 @@
+ static uint32_t g_regs[REG_WORDS], g_prog[PROG_ROWS][4];
+ static float g_consts[CONST_ROWS][4];
+ 
+-static void q_timed_wait(void)
+-{
+-    struct timespec ts;
+-    clock_gettime(CLOCK_REALTIME, &ts);
+-    ts.tv_nsec += 2000000;
+-    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+-    pthread_cond_timedwait(&s_q_cv, &s_q_lock, &ts);
+-}
++/* Sleeps while `cond` holds, at most 2 ms at a time. */
++#define Q_WAIT_WHILE(slot, cond) do {                                        \
++    for (;;) {                                                               \
++        int32_t turn_ = __atomic_load_n(&(slot)->turn, __ATOMIC_SEQ_CST);    \
++        if (!(cond))                                                         \
++            break;                                                           \
++        nx_gil_sleep(slot, turn_, 2000000);                                  \
++    }                                                                        \
++} while (0)
+ 
+ /* Room for `size` contiguous bytes; returns where to write them. */
+ static uint8_t *q_reserve(size_t size)
+@@ -7006,12 +7046,7 @@
+         need += Q_BYTES - off;                  /* the wrap filler */
+     if (Q_BYTES - (s_q_head - __atomic_load_n(&s_q_tail, __ATOMIC_ACQUIRE)) < need) {
+         uint64_t t0 = q_now_ns();
+-        pthread_mutex_lock(&s_q_lock);
+-        s_q_producer_waits = 1;
+-        while (Q_BYTES - (s_q_head - __atomic_load_n(&s_q_tail, __ATOMIC_ACQUIRE)) < need)
+-            q_timed_wait();
+-        s_q_producer_waits = 0;
+-        pthread_mutex_unlock(&s_q_lock);
++        Q_WAIT_WHILE(&s_q_room, Q_BYTES - (s_q_head - __atomic_load_n(&s_q_tail, __ATOMIC_SEQ_CST)) < need);
+         __atomic_add_fetch(&s_q_exec_wait_ns, q_now_ns() - t0, __ATOMIC_RELAXED);
+     }
+     if (off + size > Q_BYTES) {
+@@ -7027,11 +7062,7 @@
+ static void q_publish(size_t size)
+ {
+     __atomic_store_n(&s_q_head, s_q_head + size, __ATOMIC_SEQ_CST);
+-    if (__atomic_load_n(&s_q_consumer_waits, __ATOMIC_SEQ_CST)) {
+-        pthread_mutex_lock(&s_q_lock);
+-        pthread_cond_broadcast(&s_q_cv);
+-        pthread_mutex_unlock(&s_q_lock);
+-    }
++    nx_gil_signal(&s_q_filled);
+ }
+ 
+ /* The shadow blocks that changed since the last record. The executor marks
+@@ -7228,12 +7259,7 @@
+     }
+     if (__atomic_load_n(&s_q_flips, __ATOMIC_ACQUIRE) >= max_flips) {
+         uint64_t t0 = q_now_ns();
+-        pthread_mutex_lock(&s_q_lock);
+-        s_q_producer_waits = 1;
+-        while (__atomic_load_n(&s_q_flips, __ATOMIC_ACQUIRE) >= max_flips)
+-            q_timed_wait();
+-        s_q_producer_waits = 0;
+-        pthread_mutex_unlock(&s_q_lock);
++        Q_WAIT_WHILE(&s_q_room, __atomic_load_n(&s_q_flips, __ATOMIC_SEQ_CST) >= max_flips);
+         __atomic_add_fetch(&s_q_exec_wait_ns, q_now_ns() - t0, __ATOMIC_RELAXED);
+     }
+     nreg = q_reg_collect();
+@@ -7263,12 +7289,7 @@
+             uint64_t t0;
+             merge_flush();                      /* nothing follows: draw what is held */
+             t0 = q_now_ns();
+-            pthread_mutex_lock(&s_q_lock);
+-            __atomic_store_n(&s_q_consumer_waits, 1, __ATOMIC_SEQ_CST);
+-            while (__atomic_load_n(&s_q_head, __ATOMIC_SEQ_CST) == s_q_tail)
+-                q_timed_wait();
+-            __atomic_store_n(&s_q_consumer_waits, 0, __ATOMIC_SEQ_CST);
+-            pthread_mutex_unlock(&s_q_lock);
++            Q_WAIT_WHILE(&s_q_filled, __atomic_load_n(&s_q_head, __ATOMIC_SEQ_CST) == s_q_tail);
+             __atomic_add_fetch(&s_q_gl_idle_ns, q_now_ns() - t0, __ATOMIC_RELAXED);
+             continue;
+         }
+@@ -7312,11 +7333,7 @@
+             }
+         }
+         __atomic_store_n(&s_q_tail, s_q_tail + h->size, __ATOMIC_SEQ_CST);
+-        if (__atomic_load_n(&s_q_producer_waits, __ATOMIC_SEQ_CST)) {
+-            pthread_mutex_lock(&s_q_lock);
+-            pthread_cond_broadcast(&s_q_cv);
+-            pthread_mutex_unlock(&s_q_lock);
+-        }
++        nx_gil_signal(&s_q_room);
+     }
+     return NULL;
+ }

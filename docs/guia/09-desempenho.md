@@ -84,6 +84,40 @@ Armadilhas encontradas nesse caminho:
 
 - **Meça fora da primeira fase.** O código nativo de VU1 vem dos microprogramas gravados, e o que não foi gravado cai no interpretador, dezenas de vezes mais lento. No PC um JIT esconde isso. No God of War só o convés estava coberto. Se uma fase é muito mais lenta que outra, procure `stepInterpreted` no perfil antes de otimizar, e capture todas as fases ([como](../jogos/god-of-war/desempenho.md#microprogramas-sem-código-nativo-2026-12-13-tarde)).
 
+## O driver do Mesa numa thread própria (Midnight Club 3, 2026-12-16)
+
+Quando a thread que chama o OpenGL é o limite e o perfil dela se espalha por dezenas de funções do Mesa e do nouveau, não há função para otimizar. O Mesa tem a *glthread*, que põe as chamadas numa fila e roda o driver em outra thread. O EGL do `switch-mesa` nunca a liga. `switch/mc3/src/nx_gl.c` liga à mão, com quatro cuidados:
+
+1. **`thrd_create`:** o Mesa espera 0 para sucesso e o `thrd_success` do newlib é 4. Sem corrigir, ele acha que a thread não subiu, libera a fila que ela está usando e o jogo cai logo depois (`exception 0x101`, endereço sem relação). A correção é um `--wrap=thrd_create` só para essa criação.
+2. **Pilha:** os 128 KB padrão são poucos, porque os shaders compilam nessa thread. Usar 2 MB.
+3. **Gancho do EGL:** a thread chama `set_background_context`, que o EGL do Switch não tem. O ponteiro no contexto é trocado por uma função nossa. Os deslocamentos valem para o `switch-mesa` 20.1.0-5 e o código confere as instruções antes de escrever.
+4. **Troca de quadro:** `eglSwapBuffers` mexe no contexto fora da fila, então antes dela é preciso `_mesa_glthread_finish`.
+
+Resultado: o tempo em chamadas de desenho caiu de 17,1 para 4,5 ms por quadro. O fps só sobe se essa thread for mesmo o limite: confira a folga de cada thread antes e depois.
+
+## A fila da glthread do Mesa 20.1 (Midnight Club 3, 2026-12-16)
+
+A `util_queue` do Mesa usa um mutex e duas condições. Entregar cada lote de 8 KB custava 12,5% da thread de OpenGL. `switch/mc3/src/nx_gl.c` a troca por um anel de um escritor e um leitor, que só entra no kernel se o outro lado dorme.
+
+- **Não submeta o laço com `job` nulo:** `util_queue_thread_func` pula trabalhos nulos. O laço nunca roda, a fila de 7 lotes enche e o jogo para no carregamento.
+- **`_mesa_glthread_finish` precisa esperar também os trabalhos próprios** que entram no anel, não só o último lote do Mesa.
+
+## Travada ao enviar texturas no nouveau
+
+Sintoma: 0,5 a 0,9 s parado quando o jogo carrega dezenas ou centenas de texturas, mesmo pequenas. São três custos, nesta ordem:
+
+1. **Um buffer temporário por nível de textura.** `nvc0_miptree_transfer_map` chama `nouveau_bo_new`, que aloca, muda o atributo da memória, mapeia na GPU e zera; depois tudo é desfeito. Solução: `switch/mc3/src/nx_bo.c` guarda esses buffers e os reaproveita. Uma contagem de referências igual a 1 quer dizer que só o depósito o tem, e `nouveau_bo_map` espera a GPU. Reduziu a travada quase pela metade.
+2. **BGRA para RGBA texel por texel** (`convert_ubyte`, 85% do `glTexImage2D`). Solução: trocar com NEON antes e entregar RGBA.
+3. **Chamadas síncronas.** Com a glthread, toda chamada que lê memória do app espera a fila esvaziar. Solução: copiar os texels e pôr o envio na fila do driver. Sozinha não reduz a travada grande, só a muda de thread.
+
+## Lock global do guest: acordar só o próximo (xboxrecomp, 2026-12-16)
+
+Runtimes que imitam um console de uma CPU só deixam o código do jogo rodar sob um lock. Se ele for uma fila com mutex e `WakeAll`, cada troca acorda todas as threads e elas brigam pelo mutex. No perfil isso aparece como `svcArbitrateLock` (briga, 12%) ao lado de `svcWaitProcessWideKeyAtomic` (espera, 11%).
+
+- **Uma palavra por senha**, com `svcWaitForAddress` e `svcSignalToAddress`: quem solta acorda só o próximo, e sem disputa não há chamada de sistema (`switch/mc3/src/nx_gil.c`).
+- **Desligue o pedido de "me dê a vez" ao receber o lock.** Deixá-lo ligado enquanto houver fila fez o lock trocar de mão a cada função: de 5 mil para 16 mil trocas por segundo, sem ganho.
+- **Sem `sched_yield` ao ceder:** a fila já garante a vez do outro, e o *yield* pode entregar o núcleo por uma fatia de 10 ms.
+
 ## Queda lenta com o tempo: lista de recursos do nouveau
 
 Medições de poucos minutos não mostram o que acumula. No God of War, uma partida deixada parada na mesma cena foi de 30 fps a 14 em ~25 minutos, com a thread principal subindo de 16% para 78% de um núcleo.
@@ -256,6 +290,10 @@ Para comparar builds com números, e não com impressão, o `switch/bench/` roda
 - `-DGHC_BENCH=ON` compila a build de teste: pasta de dados própria (`/switch/ghc-bench`, os saves do usuário não são tocados), o cenário nos argumentos e o watchdog do cenário desligado (ele encerra o jogo após 8 s sem consulta à UI, e o único teste dele é `gh2::moviePlaying`, embrulhado para devolver `true`).
 
 Por que a substituição de exefs e não um NRO: o disco do GH II tem 4,6 GB e o cartão é FAT32 (máximo de 4 GB por arquivo), e um NRO não consegue montar o romfs de outro título (`romfsMountDataStorageFromProgram` → `0xcbf39a02`; `fsOpenFileSystemWithId` → `2002-6000`, permissão). A substituição usa o disco que já está dentro do NSP. **Rode duas vezes** quando a mudança mexe em cache: a primeira o monta, a segunda é o boot de todo dia.
+
+### Comparar numa cena que já bate no teto
+
+Com o jogo em 30 de 30, uma otimização não aparece no fps. Prenda a CPU num clock menor (1020 MHz) e compare as duas versões na mesma cena parada. Duas ressalvas: o limite pode ser outro em clock cheio, e dirigir sem ver não serve de comparação, porque cada volta passa por cenas diferentes.
 
 ### Profiler por amostragem
 

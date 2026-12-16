@@ -1,0 +1,23 @@
+--- a/nv2a_pb_exec.c
++++ b/nv2a_pb_exec.c
+@@ -4587,15 +4587,17 @@
+              * retired them, and D3D's two-entry flip queue was overwritten:
+              * NFSU2's PersistDisplay then waited on a flip whose vblank had
+              * gone by. */
+-            ULONGLONG give_up = GetTickCount64() + 250;
++            /* Switch: 75 ms, not 250. A retire goes missing every few minutes
++             * of play; a real one takes two vblanks at most. */
++            ULONGLONG give_up = GetTickCount64() + 75;
+             for (;;) {
+                 flip_apply_retired();
+                 if (s_gpu.flip_read != s_gpu.flip_write)
+                     break;
+                 if (GetTickCount64() > give_up) {
+                     static unsigned timeouts;
+-                    if (timeouts++ < 8)
+-                        fprintf(stderr, "  [PB] FLIP_STALL: no flip retired in 250 ms "
++                    if (timeouts++ < 64)
++                        fprintf(stderr, "  [PB] FLIP_STALL: no flip retired in 75 ms "
+                                 "(read %u write %u), going on\n",
+                                 s_gpu.flip_read, s_gpu.flip_write);
+                     /* Taken as a lost sync: the read index one off the

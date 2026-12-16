@@ -1,0 +1,150 @@
+--- a/kernel_bridge.c
++++ b/kernel_bridge.c
+@@ -578,8 +578,17 @@
+  * RECOMP_GIL=0 turns it off. Nesting (kernel -> guest callback -> kernel) is
+  * per thread: t_gil_depth counts entries, and a kernel call parks the whole
+  * count and restores it. */
+-static CRITICAL_SECTION   s_gil_cs;
+-static CONDITION_VARIABLE s_gil_cv;
++/* Switch: each ticket waits on its own word, so a hand-over wakes the next
++ * thread and no other, and an uncontended one makes no system call. Upstream
++ * wakes every waiter, and all of them queue for s_gil_cs: a quarter of the main
++ * thread's time went there. The waiting itself is in switch/mc3/src/nx_gil.c
++ * (<switch.h> and the Win32 names do not mix). */
++#include "nx_gil.h"
++#define GIL_SLOTS 64u
++static nx_gil_slot s_gil_slots[GIL_SLOTS];
++static nx_gil_slot s_gil_idle;              /* gil_yield_wait's */
++#define GIL_SERVING() __atomic_load_n(&s_gil_serving, __ATOMIC_SEQ_CST)
++#define GIL_NEXT()    __atomic_load_n(&s_gil_next, __ATOMIC_SEQ_CST)
+ static volatile uint64_t  s_gil_next, s_gil_serving;
+ static volatile int       s_gil_on = -1;
+ static RECOMP_TLS int     t_gil_depth;
+@@ -597,8 +606,6 @@
+ {
+     if (s_gil_on < 0) {
+         const char *e = getenv("RECOMP_GIL");
+-        InitializeCriticalSection(&s_gil_cs);
+-        InitializeConditionVariable(&s_gil_cv);
+         s_gil_on = !(e && *e == '0');
+         if (s_gil_on)
+             fprintf(stderr, "  [THREAD] guest code serialised under one lock (RECOMP_GIL)\n");
+@@ -694,15 +701,19 @@
+     DWORD blocker;
+     const char *blocker_label;
+     LARGE_INTEGER t0, t1, f;
++    static RECOMP_TLS int known;
++    if (!known) {
++        known = 1;
++        nx_gil_guest_thread(xbox_gil_my_label());
++    }
+     QueryPerformanceCounter(&t0);
+-    EnterCriticalSection(&s_gil_cs);
+-    me = s_gil_next++;
+-    waited = me != s_gil_serving;
+-    ahead = (int)(me - s_gil_serving);
++    me = __atomic_fetch_add(&s_gil_next, 1, __ATOMIC_SEQ_CST);
++    ahead = (int)(me - GIL_SERVING());
++    waited = ahead != 0;
+     blocker = s_gil_holder_tid;
+     blocker_label = s_gil_holder_label;
+-    if (me != s_gil_serving && eager) {
+-        s_gil_waiting[prio]++;
++    if (waited && eager) {
++        __atomic_add_fetch(&s_gil_waiting[prio], 1, __ATOMIC_SEQ_CST);
+         counted = 1;
+         if ((prio >= GIL_CRITICAL && prio > s_gil_holder_prio)
+             || (t_gil_main && prio >= s_gil_holder_prio))
+@@ -710,15 +721,24 @@
+     }
+     /* A thread at DISPATCH (an ISR/DPC, or a raised section) runs before
+      * anything below it on the Xbox: ask for the lock at once. */
+-    if (me != s_gil_serving && xbox_thread_holds_dispatch()) {
++    if (waited && xbox_thread_holds_dispatch()) {
+         g_gil_contended = 1;
+     }
+-    while (me != s_gil_serving)
+-        if (!SleepConditionVariableCS(&s_gil_cv, &s_gil_cs, 1))
+-            g_gil_contended = 1;           /* 1 ms and still waiting */
++    if (waited) {
++        nx_gil_slot *slot = &s_gil_slots[me % GIL_SLOTS];
++        if (ahead == 1)
++            nx_gil_spin(&s_gil_serving, me, 15);   /* most holds are short */
++        for (;;) {
++            int32_t turn = __atomic_load_n(&slot->turn, __ATOMIC_SEQ_CST);
++            if (me == GIL_SERVING())
++                break;
++            if (!nx_gil_sleep(slot, turn, 1000000))
++                g_gil_contended = 1;       /* 1 ms and still waiting */
++        }
++    }
+     if (eager) {
+         if (counted)
+-            s_gil_waiting[prio]--;
++            __atomic_sub_fetch(&s_gil_waiting[prio], 1, __ATOMIC_SEQ_CST);
+         s_gil_holder_prio = prio;
+         {
+             static int seen[GIL_PRIOS];
+@@ -729,10 +749,11 @@
+         /* Keep asking while someone above us waits; lower waiters raise it
+          * again when their millisecond runs out. */
+         g_gil_contended = gil_higher_waiting(prio);
+-    } else if (s_gil_next - s_gil_serving <= 1) {
+-        g_gil_contended = 0;               /* nobody behind us */
++    } else {
++        /* Whoever is behind us asks again once its millisecond is up. Left
++         * set, as upstream does, the lock changed hands at every function. */
++        g_gil_contended = 0;
+     }
+-    LeaveCriticalSection(&s_gil_cs);
+     s_gil_holder_esp = (uint32_t *)&g_esp;
+     s_gil_holder_tid = GetCurrentThreadId();
+     s_gil_holder_label = xbox_gil_my_label();
+@@ -784,10 +805,11 @@
+ static void gil_unlock(void)
+ {
+     s_gil_holder_tid = 0;
+-    EnterCriticalSection(&s_gil_cs);
+-    s_gil_serving++;
+-    WakeAllConditionVariable(&s_gil_cv);
+-    LeaveCriticalSection(&s_gil_cs);
++    uint64_t next = __atomic_add_fetch(&s_gil_serving, 1, __ATOMIC_SEQ_CST);
++    if (GIL_NEXT() != next)
++        nx_gil_signal(&s_gil_slots[next % GIL_SLOTS]);
++    else if (__atomic_load_n(&s_gil_idle.asleep, __ATOMIC_SEQ_CST))
++        nx_gil_signal(&s_gil_idle);
+ }
+ 
+ void xbox_gil_enter(void)
+@@ -850,14 +872,13 @@
+     if (!q || !gil_enabled() || t_gil_depth > 0)
+         return;
+     t0 = GetTickCount();
+-    EnterCriticalSection(&s_gil_cs);
+-    while (s_gil_next != s_gil_serving) {
++    for (;;) {
++        int32_t turn = __atomic_load_n(&s_gil_idle.turn, __ATOMIC_SEQ_CST);
+         DWORD el = GetTickCount() - t0;
+-        if (el >= (DWORD)q)
++        if (GIL_NEXT() == GIL_SERVING() || el >= (DWORD)q)
+             break;
+-        SleepConditionVariableCS(&s_gil_cv, &s_gil_cs, (DWORD)q - el);
++        nx_gil_sleep(&s_gil_idle, turn, 1000000);   /* 1 ms: a signal can be missed */
+     }
+-    LeaveCriticalSection(&s_gil_cs);
+ }
+ 
+ /* A project's check for this thread's poll loops, run at every periodic
+@@ -888,7 +909,11 @@
+ {
+     if (t_gil_depth <= 0 || t_gil_nopreempt || xbox_thread_holds_dispatch())
+         return;
+-    recomp_spin_yield();
++    /* Switch: without upstream's yield of the core. The one waiting has its
++     * ticket, and the yield could give the core away for a 10 ms slice. */
++    xbox_gil_resume(xbox_gil_suspend());
++    if (t_spin_hook)
++        t_spin_hook();
+ }
+ 
+ #define GUEST_CALL(f) do { xbox_gil_enter(); (f)(); xbox_gil_leave(); } while (0)

@@ -108,6 +108,21 @@ Hoje tudo convive em `switch/`. Ao começar o segundo jogo, o plano é mover os 
 | `switch/gow2/tools/vu1_split/` | genérico para o VU1 do PS2Recomp | teste de dependência entre tarefas seguidas do VU1 (o que uma deixa para a outra), antes de dividir o VU1 em núcleos |
 | `switch/gow2/tools/gow2_toc.py`, `gow2_hero_fix.py` | do jogo | corrigem o disco extraído da "Infernal edition": vídeos widescreen repetidos e textura da cabeça do Kratos |
 
+## Jogos de Xbox (`switch/mc3/`)
+
+| Arquivo | Classificação | O que faz | O que adaptar |
+|---|---|---|---|
+| `tools/lift.py` | por recompilador (xboxrecomp) | extrai o disco, confere a edição e gera o C | caminhos de `config/`, seções MMIO e o que muda entre edições |
+| `tools/build.sh` | do jogo | a chamada de CMake do upstream, sem Docker, e os patches numa cópia em `build/mc3/patched` | opções `MC3_*` |
+| `cmake/extra.cmake` | genérico (técnica) | põe fontes nossas e troca um arquivo do upstream pela cópia com patch, sem editar o submódulo | nomes dos alvos |
+| `src/nx_gl.c` | genérico para OpenGL no Switch | driver do Mesa numa thread própria com fila sem mutex, texturas enviadas por ela, prioridade da thread do jogo, amostrador | conferir os deslocamentos se o `switch-mesa` mudar |
+| `src/nx_nsp.c`, `tools/make_nsp.sh`, `nsp/mc3.json` | genérico / do jogo | process handle num título instalado; NSP só com o programa | ID, nome e ícone |
+| `src/nx_bo.c` | genérico para OpenGL no Switch | depósito de buffers de envio do nouveau | conferir o `0x50` do contador se a `libdrm_nouveau` mudar |
+| `patches/renderer-queue.patch`, `patches/flip-stall.patch` | por recompilador (xboxrecomp) | fila do renderer sem mutex, checagem de textura em quartos, CRC32; espera curta por quadro perdido | nada em outro jogo do xboxrecomp na mesma versão |
+| `src/nx_lifted.h`, `src/hot_functions.h`, `tools/hot_functions.py` | por recompilador / do jogo | ponteiro de thread lido no lugar; funções quentes juntas | gerar `hot_functions.h` com amostras do jogo |
+| `patches/guest-lock.patch`, `src/nx_gil.c` | por recompilador (xboxrecomp) | lock do guest que acorda só o próximo da fila | nada em outro jogo do xboxrecomp na mesma versão |
+| `tools/glprof.py` | genérico | dá nome às amostras e mostra a cadeia de quem chamou | nada |
+
 ## Os `--wrap` do link
 
 O `--wrap=f` faz o linker mandar toda chamada a `f` vinda de **outro** arquivo objeto para `__wrap_f`. O original continua acessível como `__real_f`. É a principal ferramenta para mexer no comportamento sem editar o upstream nem as bibliotecas.
