@@ -29,6 +29,7 @@ Ports de jogos de PS2 recompilados estaticamente para rodar nativos no Nintendo 
 | `switch/src/` | código do Switch e headers que sombreiam os do upstream |
 | `switch/compat/` | o que falta no newlib (`execinfo.h`) e o prelúdio |
 | `switch/probe/` | NRO de sondagem da fase 0 |
+| `switch/rpgmv/` | carregador de jogos RPG Maker MV sobre o nx.js; a parte de cada jogo fica em `build/<jogo>/` |
 | `nxagent/` | sysmodule + cliente Python para controlar o console pela rede (`docs/guia/12-agente.md`) |
 | `ISOS/` | discos do usuário (ignorado pelo git) |
 | `docs/guia/` | roteiro genérico do porte, catálogo dos módulos, base para automação |

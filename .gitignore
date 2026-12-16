@@ -32,3 +32,6 @@ __pycache__/
 nxagent/key.txt
 nxagent/key.txt.old
 backups/
+
+# JavaScript packages (switch/rpgmv)
+node_modules/

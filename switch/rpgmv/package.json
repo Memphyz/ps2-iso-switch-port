@@ -1,0 +1,15 @@
+{
+  "name": "rpgmv-nx",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Runs an RPG Maker MV (NW.js) game on the Switch over nx.js",
+  "type": "module",
+  "devDependencies": {
+    "@nx.js/nro": "1.0.0-beta.8",
+    "@nx.js/nsp": "1.0.0-beta.8",
+    "@noble/hashes": "1.8.0",
+    "buffer": "6.0.3",
+    "esbuild": "0.25.0",
+    "fflate": "0.8.2"
+  }
+}

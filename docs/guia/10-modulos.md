@@ -123,6 +123,19 @@ Hoje tudo convive em `switch/`. Ao começar o segundo jogo, o plano é mover os 
 | `patches/guest-lock.patch`, `src/nx_gil.c` | por recompilador (xboxrecomp) | lock do guest que acorda só o próximo da fila | nada em outro jogo do xboxrecomp na mesma versão |
 | `tools/glprof.py` | genérico | dá nome às amostras e mostra a cadeia de quem chamou | nada |
 
+## Jogos em JavaScript (`switch/rpgmv/`)
+
+Carregador de RPG Maker MV sobre o nx.js. Genérico para MV feito para NW.js; o que é do jogo fica em `build/<jogo>/game.js`.
+
+| Módulo | Para quê |
+|---|---|
+| `src/node.js` | `fs`, `path`, `zlib`, `crypto`; pasta do jogo sem diferença de maiúsculas; save por arquivo temporário |
+| `src/browser.js` | DOM mínimo, `fetch`/XHR locais, WebGL 1 sobre WebGL 2, áudio e controle |
+| `src/tune.js` | funções do motor trocadas em memória por desempenho |
+| `src/clocks.js` | CPU a 1785 MHz e GPU a 768 MHz, reconferidas a cada 5 s |
+| `src/probe.js` | custo por função e por desenho na GPU, só com `diag.on` |
+| `tools/build.mjs`, `tools/push.py` | montagem do pacote; envio de uma pasta por USB |
+
 ## Os `--wrap` do link
 
 O `--wrap=f` faz o linker mandar toda chamada a `f` vinda de **outro** arquivo objeto para `__wrap_f`. O original continua acessível como `__real_f`. É a principal ferramenta para mexer no comportamento sem editar o upstream nem as bibliotecas.

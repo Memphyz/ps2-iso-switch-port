@@ -114,6 +114,7 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 
 | Sintoma | Causa → correção | Detalhe |
 |---|---|---|
+| jogo RPG Maker MV mudo, sem erro no log | decodificador Vorbis em WASM que não roda, ou que grava por cima do substituto → decodificador nativo num objeto congelado | [Coffin](../jogos/coffin/README.md) |
 | o som para de vez depois de alguns segundos | thread de áudio do SDL na mesma prioridade do jogo → núcleo 2, prioridade 0x28 (`nx_trace.cpp`) | [04](04-console.md#áudio-a-thread-do-dispositivo-pode-morrer-de-fome) |
 | `[audio] device restarted` no log | `audrenWaitFrame` preso → a voz é reiniciada sozinha (informativo) | [04](04-console.md#áudio-a-thread-do-dispositivo-pode-morrer-de-fome) |
 | áudio reinicia logo depois dos dumps do profiler | dump na prioridade de amostragem → dump em prioridade baixa | [09](09-desempenho.md#fontes-de-travadinha-encontradas-e-as-correções-genéricas) |
@@ -133,6 +134,7 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 
 | Sintoma | Causa → correção | Detalhe |
 |---|---|---|
+| jogo com PixiJS cai para 30 fps depois de algumas trocas de cena | cadeia de `if` por textura no shader em lote → `SPRITE_MAX_TEXTURES = 1` | [Coffin](../jogos/coffin/README.md) |
 | quedas a 9–12 fps só quando a fila do GS enche (God of War II) | `malloc`/`free` do newlib num caminho quente entre duas threads: a trava global do heap fez a VU1 e o estágio do GS esperarem um pelo outro → memória reservada na partida, nunca `malloc` por pacote | [GoW II desempenho](../jogos/god-of-war-2/desempenho.md) |
 | gravação de tarefas da VU1 dá 0 dependências e uma imagem só | gravou o vídeo ou o carregamento (`GOW_VU1_TASK_DELAY` curto) → confira as imagens e o tamanho dos pacotes, grave mais tarde | [GoW II desempenho](../jogos/god-of-war-2/desempenho.md#a-vu1-pode-ser-dividida-em-dois-núcleos-2026-12-14) |
 | o perfil aponta a anotação de flags e tempo da VU1, mas tirá-la não acelera | a amostra cai na instrução que espera a memória, e essas linhas ficam ao lado das contas que realmente demoram → meça na bancada antes de mexer | [GoW II desempenho](../jogos/god-of-war-2/desempenho.md#última-rodada-na-vu1-o-enxugamento-das-regiões-não-ganha-2026-12-14) |
@@ -215,6 +217,7 @@ As linhas marcadas com **[GH]** aconteceram em um jogo só, mas o padrão costum
 
 | Sintoma | Causa → correção | Detalhe |
 |---|---|---|
+| o teste automático abriu outro jogo | o NRO caiu e os botões foram para a tela inicial → conferir `nxagent.py app` antes de cada `press` | [Coffin](../jogos/coffin/README.md) |
 | homebrew com ~442 MB de memória | abriu pelo Álbum → title takeover (segurar R num jogo), ou `run` do agente | [04](04-console.md#rodar-um-nro) |
 | `curl -C -` diz que enviou, mas nada muda | o arquivo remoto é maior → enviar sem `-C -` | [04](04-console.md#transferir-arquivos-ftp-do-dbi) |
 | a porta 1234 não manda banner | é a instalação pela rede do DBI, não FTP | [04](04-console.md#transferir-arquivos-ftp-do-dbi) |
