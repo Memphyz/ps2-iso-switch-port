@@ -1,0 +1,93 @@
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_stage.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_stage.cpp
+@@ -32,6 +32,11 @@
+     static_assert((kRingBytes & (kRingBytes - 1u)) == 0u, "ring offsets are masked");
+     // Larger packets (big image uploads) are queued as a heap copy, so a record always fits the ring.
+     constexpr uint32_t kInlineMax = 128u << 10;
++    // Switch port (switch/gow2/patches/gs-stage-spill.patch): with the ring full, packets go to a second ring of this
++    // size instead of stopping the VU1. The first stays small enough for the L2, and its last 256 KB hold their records.
++    // Not the heap: with the ring full for long, the threads fought over newlib's malloc lock (17 frames a second).
++    constexpr uint64_t kSpillBytes = 8u << 20;
++    constexpr uint32_t kSpill = 3u; // body: the packet's address and the second ring's tail after it
+ 
+     enum : uint32_t { kInline = 0u, kHeap = 1u, kWrap = 2u };
+     struct Record
+@@ -67,7 +72,10 @@
+         // Switch port: the producer's and the stage's fields on separate cache lines; both sides write theirs per packet
+         alignas(64) std::atomic<uint64_t> head{0}; // bytes written (producer)
+         uint64_t seenTail = 0;             // producer: `tail` as last read (it only grows)
++        uint64_t spillHead = 0;            // producer: the second ring's head
++        uint8_t *spill = nullptr;
+         alignas(64) std::atomic<uint64_t> tail{0}; // bytes consumed (stage)
++        std::atomic<uint64_t> spillTail{0};        // stage: the second ring's tail
+         std::atomic<bool> busy{false};     // the stage is processing records
+         alignas(64)
+         std::atomic<bool> sleeping{false}; // the stage waits on `work`
+@@ -151,6 +159,13 @@
+                     s.process(static_cast<GifPathId>(r.path), copy->data(), r.size);
+                     delete copy;
+                 }
++                else if (r.kind == kSpill)
++                {
++                    uint64_t at[2];
++                    std::memcpy(at, body, sizeof(at));
++                    s.process(static_cast<GifPathId>(r.path), reinterpret_cast<const uint8_t *>(at[0]), r.size);
++                    s.spillTail.store(at[1], std::memory_order_release);
++                }
+                 else
+                     s.process(static_cast<GifPathId>(r.path), body, r.size);
+                 tail += sizeof(Record) + bodyBytes(r.kind, r.size);
+@@ -207,6 +222,8 @@
+             return;
+         if (!s.ring)
+             s.ring = static_cast<uint8_t *>(::operator new(kRingBytes, std::align_val_t(64)));
++        if (!s.spill)
++            s.spill = static_cast<uint8_t *>(::operator new(kSpillBytes, std::align_val_t(64)));
+         s.process = std::move(process);
+         s.afterBatch = std::move(afterBatch);
+         s.stop.store(false);
+@@ -248,13 +265,27 @@
+     void push(GifPathId path, const uint8_t *data, uint32_t size)
+     {
+         Stage &s = stage();
+-        const uint32_t kind = size > kInlineMax ? kHeap : kInline;
+-        const uint64_t need = sizeof(Record) + bodyBytes(kind, size);
++        uint32_t kind = size > kInlineMax ? kHeap : kInline;
++        uint64_t need = sizeof(Record) + bodyBytes(kind, size);
++        uint64_t spillAt = 0;
+         uint64_t head = s.head.load(std::memory_order_relaxed);
+         // the former queue's bound: wait while more than kMaxQueuedBytes are queued (a lone larger packet still goes)
+         if (const uint64_t bound = head + need + (kRingBytes - kMaxQueuedBytes);
+             bound - s.seenTail > kRingBytes && head != (s.seenTail = s.tail.load(std::memory_order_acquire)))
+-            waitSpace(s, bound);
++        {
++            spillAt = s.spillHead;
++            const uint64_t room = kSpillBytes - (spillAt & (kSpillBytes - 1u)), bytes = (uint64_t(size) + 15u) & ~uint64_t(15u);
++            if (bytes > room) // does not fit before the end: from the start
++                spillAt += room;
++            if (kind == kInline && spillAt + bytes - s.spillTail.load(std::memory_order_acquire) <= kSpillBytes)
++            {
++                kind = kSpill;
++                need = sizeof(Record) + bodyBytes(kind, size);
++                s.spillHead = spillAt + bytes;
++            }
++            else
++                waitSpace(s, bound);
++        }
+         uint64_t offset = head & (kRingBytes - 1u);
+         if (offset + need > kRingBytes)
+         {
+@@ -274,6 +305,13 @@
+             auto *copy = new std::vector<uint8_t>(data, data + size);
+             std::memcpy(s.ring + offset + sizeof(Record), &copy, sizeof(copy));
+         }
++        else if (kind == kSpill)
++        {
++            uint8_t *to = s.spill + (spillAt & (kSpillBytes - 1u));
++            std::memcpy(to, data, size);
++            const uint64_t at[2] = {reinterpret_cast<uint64_t>(to), s.spillHead};
++            std::memcpy(s.ring + offset + sizeof(Record), at, sizeof(at));
++        }
+         else
+             std::memcpy(s.ring + offset + sizeof(Record), data, size);
+         s.head.store(head + need, std::memory_order_seq_cst);

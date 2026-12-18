@@ -1,0 +1,422 @@
+Ghost Rider: EE -> IOP SIF commands (sceSifAddCmdHandler on the IOP, sceSifSendCmd with its $t0/$t1 arguments on the EE),
+which RenderWare Audio (RWA.IRX) talks through, and the offsets of this disc's MC2_D.IRX and LIBSD.IRX builds.
+
+diff --git a/PS2Recomp/ps2xIOP/include/ps2x/iop/iop_subsystem.h b/PS2Recomp/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+--- a/PS2Recomp/ps2xIOP/include/ps2x/iop/iop_subsystem.h
++++ b/PS2Recomp/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+@@ -38,6 +38,8 @@
+         [[nodiscard]] bool canBindRpc(uint32_t sid) const noexcept;
+         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
+         void onSifTransfer(const SifTransfer &transfer);
++        // EE -> IOP SIF command packet (header included), for the handler an IOP module registered for that id.
++        [[nodiscard]] bool deliverSifCommand(uint32_t commandId, const void *packet, uint32_t packetSize);
+ 
+         // Physical IOP RAM access shared by the emulator, SIF DMA, and HLE services. Addresses are IOP addresses.
+         [[nodiscard]] uint32_t allocateMemory(uint32_t size, uint32_t alignment = 16u);
+diff --git a/PS2Recomp/ps2xIOP/src/iop_subsystem.cpp b/PS2Recomp/ps2xIOP/src/iop_subsystem.cpp
+--- a/PS2Recomp/ps2xIOP/src/iop_subsystem.cpp
++++ b/PS2Recomp/ps2xIOP/src/iop_subsystem.cpp
+@@ -277,6 +277,11 @@
+         m_impl->emulator.onSifTransfer(transfer);
+     }
+ 
++    bool IopSubsystem::deliverSifCommand(uint32_t commandId, const void *packet, uint32_t packetSize)
++    {
++        return m_impl->emulator.deliverSifCommand(commandId, packet, packetSize);
++    }
++
+     uint32_t IopSubsystem::allocateMemory(uint32_t size, uint32_t alignment)
+     {
+         return m_impl->emulator.allocateMemory(size, alignment);
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp b/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp
+--- a/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -1161,6 +1161,16 @@
+         m_impl->rpc.onSifTransfer(transfer);
+     }
+ 
++    bool IopEmulator::deliverSifCommand(uint32_t commandId, const void *packet, uint32_t packetSize)
++    {
++        IopRpcBridge::SifCommandCall call{};
++        if (!m_impl->rpc.prepareSifCommand(commandId, packet, packetSize, call))
++            return false;
++        constexpr uint64_t kSifCommandCycles = 256u; // ~7 us: the SIF1 DMA and its interrupt
++        m_impl->callGuestLater(call.function, call.gp, call.packet, call.data, kSifCommandCycles);
++        return true;
++    }
++
+     uint32_t IopEmulator::allocateMemory(uint32_t size, uint32_t alignment)
+     {
+         return m_impl->memory.allocate(size, alignment);
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.h b/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.h
+--- a/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.h
++++ b/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.h
+@@ -31,6 +31,7 @@
+         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
+         [[nodiscard]] bool hasRpcServer(uint32_t sid) const noexcept;
+         void onSifTransfer(const SifTransfer &transfer);
++        [[nodiscard]] bool deliverSifCommand(uint32_t commandId, const void *packet, uint32_t packetSize);
+ 
+         [[nodiscard]] uint32_t allocateMemory(uint32_t size, uint32_t alignment = 16u);
+         [[nodiscard]] bool freeMemory(uint32_t address);
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/services/iop_rpc.cpp b/PS2Recomp/ps2xIOP/src/emulator/services/iop_rpc.cpp
+--- a/PS2Recomp/ps2xIOP/src/emulator/services/iop_rpc.cpp
++++ b/PS2Recomp/ps2xIOP/src/emulator/services/iop_rpc.cpp
+@@ -26,6 +26,9 @@
+     void IopRpcBridge::reset()
+     {
+         m_servers.clear();
++        m_cmdHandlers.clear();
++        m_cmdRing = 0u;
++        m_cmdRingNext = 0u;
+         m_nextDmaId = 1u;
+         m_sifInitialized = false;
+     }
+@@ -166,13 +169,19 @@
+         case 7:
+         case 8:
+         case 9:
+-        case 10:
+-        case 11:
+         case 14: // InitRpc
+         case 15:
+         case 16:
+             setV0(0);
+             return true;
++        case 10: // sceSifAddCmdHandler(cid, handler, data)
++            m_cmdHandlers[cpu.gpr[4]] = {cpu.gpr[5], cpu.gpr[6], cpu.gpr[28]};
++            setV0(0);
++            return true;
++        case 11: // sceSifRemoveCmdHandler(cid)
++            m_cmdHandlers.erase(cpu.gpr[4]);
++            setV0(0);
++            return true;
+         case 12: // sceSifSendCmd
+         case 13: // isceSifSendCmd
+         {
+@@ -378,8 +387,28 @@
+         (void)transfer;
+     }
+ 
++    bool IopRpcBridge::prepareSifCommand(uint32_t commandId, const void *packet, uint32_t packetSize, SifCommandCall &call)
++    {
++        constexpr uint32_t kSlot = 128u, kSlots = 32u;
++        const auto handler = m_cmdHandlers.find(commandId);
++        if (handler == m_cmdHandlers.end() || handler->second.function == 0u || packetSize > kSlot)
++            return false;
++        if (m_cmdRing == 0u && (m_cmdRing = m_memory.allocate(kSlot * kSlots, 64u)) == 0u)
++            return false;
++        const uint32_t address = m_cmdRing + (m_cmdRingNext++ % kSlots) * kSlot;
++        if (!m_memory.writeRam(address, packet, packetSize))
++            return false;
++        call = {handler->second.function, handler->second.gp, address, handler->second.data};
++        return true;
++    }
++
+     void IopRpcBridge::removeServersInRange(uint32_t base, uint32_t size)
+     {
++        for (auto handler = m_cmdHandlers.begin(); handler != m_cmdHandlers.end();)
++        {
++            const uint32_t function = IopMemory::physicalAddress(handler->second.function);
++            handler = function >= base && function < base + size ? m_cmdHandlers.erase(handler) : std::next(handler);
++        }
+         for (auto server = m_servers.begin(); server != m_servers.end();)
+         {
+             const uint32_t function = IopMemory::physicalAddress(server->second.function);
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/services/iop_rpc.h b/PS2Recomp/ps2xIOP/src/emulator/services/iop_rpc.h
+--- a/PS2Recomp/ps2xIOP/src/emulator/services/iop_rpc.h
++++ b/PS2Recomp/ps2xIOP/src/emulator/services/iop_rpc.h
+@@ -56,6 +56,16 @@
+         [[nodiscard]] bool dispatchSifCmdImport(uint16_t ordinal, IopCpuState &cpu);
+         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request, IopGuestExecutor &executor);
+         void onSifTransfer(const SifTransfer &transfer);
++        // EE -> IOP SIF command: the packet goes to a ring in IOP RAM and the handler a module registered with
++        // sceSifAddCmdHandler is returned for the caller to run at interrupt level. False: no handler for that id.
++        struct SifCommandCall
++        {
++            uint32_t function = 0;
++            uint32_t gp = 0;
++            uint32_t packet = 0;
++            uint32_t data = 0;
++        };
++        [[nodiscard]] bool prepareSifCommand(uint32_t commandId, const void *packet, uint32_t packetSize, SifCommandCall &call);
+         void removeServersInRange(uint32_t base, uint32_t size);
+ 
+         [[nodiscard]] bool hasServer(uint32_t sid) const noexcept;
+@@ -94,6 +104,15 @@
+         IopKernel &m_kernel;
+         DmaCompletionCallback m_dmaCallback{};
+         std::unordered_map<uint32_t, RpcServer> m_servers;
++        struct CmdHandler
++        {
++            uint32_t function = 0;
++            uint32_t data = 0;
++            uint32_t gp = 0;
++        };
++        std::unordered_map<uint32_t, CmdHandler> m_cmdHandlers;
++        uint32_t m_cmdRing = 0; // 32 packets of 128 bytes
++        uint32_t m_cmdRingNext = 0;
+         uint32_t m_nextDmaId = 1u;
+         bool m_sifInitialized = false;
+     };
+diff --git a/PS2Recomp/ps2xIOP/src/native/iop_native_overrides.cpp b/PS2Recomp/ps2xIOP/src/native/iop_native_overrides.cpp
+--- a/PS2Recomp/ps2xIOP/src/native/iop_native_overrides.cpp
++++ b/PS2Recomp/ps2xIOP/src/native/iop_native_overrides.cpp
+@@ -318,13 +318,21 @@
+         }
+ 
+         const IopNativeOverride kOverrides[] = {
+-            {"mc2_d_irx", 0x0c8cu, "mc2_d read_page", &mcReadPage},
+-            {"mc2_d_irx", 0x0fdcu, "mc2_d write_page", &mcWritePage},
+-            {"mc2_d_irx", 0x0a98u, "mc2_d erase_block", &mcEraseBlock},
+-            {"mc2_d_irx", 0x13a8u, "mc2_d get_specs", &mcGetSpecs},
+-            {"mc2_d_irx", 0x0650u, "mc2_d init_card", &mcPresent},
+-            {"mc2_d_irx", 0x164cu, "mc2_d probe", &mcPresent},
+-            {"mc2_d_irx", 0x08d8u, "mc2_d probe_f3", &mcPresent},
++            {"mc2_d_irx", 0x0c8cu, "mc2_d read_page", &mcReadPage, 0x3400u},
++            {"mc2_d_irx", 0x0fdcu, "mc2_d write_page", &mcWritePage, 0x3400u},
++            {"mc2_d_irx", 0x0a98u, "mc2_d erase_block", &mcEraseBlock, 0x3400u},
++            {"mc2_d_irx", 0x13a8u, "mc2_d get_specs", &mcGetSpecs, 0x3400u},
++            {"mc2_d_irx", 0x0650u, "mc2_d init_card", &mcPresent, 0x3400u},
++            {"mc2_d_irx", 0x164cu, "mc2_d probe", &mcPresent, 0x3400u},
++            {"mc2_d_irx", 0x08d8u, "mc2_d probe_f3", &mcPresent, 0x3400u},
++            // Ghost Rider's MC2_D.IRX (text 0x3420): the same functions, 0x20 further
++            {"mc2_d_irx", 0x0cacu, "mc2_d read_page", &mcReadPage, 0x3420u},
++            {"mc2_d_irx", 0x0ffcu, "mc2_d write_page", &mcWritePage, 0x3420u},
++            {"mc2_d_irx", 0x0ab8u, "mc2_d erase_block", &mcEraseBlock, 0x3420u},
++            {"mc2_d_irx", 0x13c8u, "mc2_d get_specs", &mcGetSpecs, 0x3420u},
++            {"mc2_d_irx", 0x0670u, "mc2_d init_card", &mcPresent, 0x3420u},
++            {"mc2_d_irx", 0x166cu, "mc2_d probe", &mcPresent, 0x3420u},
++            {"mc2_d_irx", 0x08f8u, "mc2_d probe_f3", &mcPresent, 0x3420u},
+             {"sio2man_irx", 0x0000u, "sio2man ctrl_set", &sio2CtrlSet},
+             {"sio2man_irx", 0x0014u, "sio2man ctrl_get", &sio2CtrlGet},
+             {"sio2d_irx", 0x0978u, "sio2d probe_pad", &sio2dProbePad},
+diff --git a/PS2Recomp/ps2xRuntime/include/ps2_runtime.h b/PS2Recomp/ps2xRuntime/include/ps2_runtime.h
+--- a/PS2Recomp/ps2xRuntime/include/ps2_runtime.h
++++ b/PS2Recomp/ps2xRuntime/include/ps2_runtime.h
+@@ -283,6 +283,7 @@
+     bool freeIopMemory(uint32_t address);
+     bool readIopMemory(uint32_t address, void *destination, size_t size) const;
+     bool writeIopMemory(uint32_t address, const void *source, size_t size);
++    bool deliverIopSifCommand(uint32_t commandId, const void *packet, uint32_t packetSize);
+     bool zeroIopMemory(uint32_t address, size_t size);
+     bool isIopMemoryRange(uint32_t address, size_t size) const;
+ 
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp b/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -701,6 +701,11 @@
+     return m_iopSubsystem && m_iopSubsystem->writeMemory(address, source, size);
+ }
+ 
++bool PS2Runtime::deliverIopSifCommand(uint32_t commandId, const void *packet, uint32_t packetSize)
++{
++    return m_iopSubsystem && m_iopSubsystem->deliverSifCommand(commandId, packet, packetSize);
++}
++
+ bool PS2Runtime::zeroIopMemory(uint32_t address, size_t size)
+ {
+     return m_iopSubsystem && m_iopSubsystem->zeroMemory(address, size);
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp b/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+@@ -6,6 +6,9 @@
+ #include "runtime/ee_scheduler.h"
+ 
+ #include <algorithm>
++#include <array>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <vector>
+@@ -22,32 +25,51 @@
+         ps2_syscalls::SifLoadModule(rdram, ctx, runtime);
+     }
+ 
++    // sceSifSendCmd(cid, packet, packetSize, src, dest, size): eight register arguments, so dest and size are in $t0/$t1.
++    // The extra data is copied to IOP RAM first, then the command reaches the module's handler.
+     void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        const uint32_t srcAddr = getRegU32(ctx, 7); // $a3
+-        const uint32_t dstAddr = readStackU32(rdram, ctx, 16);
+-        const uint32_t size = readStackU32(rdram, ctx, 20);
+-        if (size != 0u && srcAddr != 0u && dstAddr != 0u)
+-        {
+-            std::vector<uint8_t> payload(size);
+-            bool valid = runtime != nullptr;
+-            for (uint32_t i = 0; i < size; ++i)
+-            {
+-                const uint8_t *src = getConstMemPtr(rdram, srcAddr + i);
+-                if (!src)
+-                {
+-                    valid = false;
+-                    break;
+-                }
+-                payload[i] = *src;
+-            }
+-            if (!valid || !runtime->writeIopMemory(dstAddr, payload.data(), payload.size()))
++        const uint32_t commandId = getRegU32(ctx, 4), packetAddr = getRegU32(ctx, 5), packetSize = getRegU32(ctx, 6);
++        const uint32_t srcAddr = getRegU32(ctx, 7), dstAddr = getRegU32(ctx, 8);
++        const int32_t extra = static_cast<int32_t>(getRegU32(ctx, 9));
++        const uint32_t size = extra > 0 ? static_cast<uint32_t>(extra) : 0u;
++        std::array<uint8_t, 112> packet{};
++        if (!runtime || packetSize < 16u || packetSize > packet.size())
++        {
++            setReturnS32(ctx, 0);
++            return;
++        }
++        const auto read = [&](uint32_t address, uint8_t *destination, uint32_t bytes)
++        {
++            for (uint32_t i = 0; i < bytes; ++i)
+             {
+-                setReturnS32(ctx, 0);
+-                return;
++                const uint8_t *source = getConstMemPtr(rdram, address + i);
++                if (!source)
++                    return false;
++                destination[i] = *source;
+             }
++            return true;
++        };
++        std::vector<uint8_t> payload(size);
++        if (!read(packetAddr, packet.data(), packetSize) || !read(srcAddr, payload.data(), size) ||
++            (size != 0u && !runtime->writeIopMemory(dstAddr, payload.data(), size)))
++        {
++            setReturnS32(ctx, 0);
++            return;
++        }
++        const uint32_t header[3] = {packetSize | (size << 8u), size != 0u ? dstAddr : 0u, commandId};
++        std::memcpy(packet.data(), header, sizeof(header));
++        const bool delivered = runtime->deliverIopSifCommand(commandId, packet.data(), packetSize);
++        static const bool trace = std::getenv("PS2X_TRACE_SIFCMD") != nullptr;
++        if (trace)
++        {
++            uint32_t words[8]{};
++            std::memcpy(words, packet.data() + 12u, std::min<uint32_t>(sizeof(words), packetSize - 12u));
++            std::fprintf(stderr, "[sifcmd] EE->IOP cid=%x size=%u extra=%u->%x delivered=%d:", commandId, packetSize, size, dstAddr, delivered);
++            for (uint32_t w : words)
++                std::fprintf(stderr, " %x", w);
++            std::fprintf(stderr, "\n");
+         }
+-
+         setReturnS32(ctx, 1);
+     }
+ 
+@@ -232,6 +254,14 @@
+                             const void *packet,
+                             size_t packetSize) noexcept
+     {
++        static const bool trace = std::getenv("PS2X_TRACE_SIFCMD") != nullptr;
++        if (trace && packet && packetSize >= 32u)
++        {
++            uint32_t words[5];
++            std::memcpy(words, static_cast<const uint8_t *>(packet) + 12u, sizeof(words));
++            std::fprintf(stderr, "[sifcmd] IOP->EE cid=%x size=%u: %x %x %x %x %x\n", commandId, static_cast<unsigned>(packetSize), words[0],
++                         words[1], words[2], words[3], words[4]);
++        }
+         if (!rdram || !runtime || !packet || packetSize < 16u || packetSize > 112u)
+             return false;
+ 
+diff --git a/tools/iop/native_overrides.txt b/tools/iop/native_overrides.txt
+--- a/tools/iop/native_overrides.txt
++++ b/tools/iop/native_overrides.txt
+@@ -1,29 +1,29 @@
+ # IRX functions replaced by native C++ (ps2xIOP/src/native/iop_native_overrides.cpp).
+ # <module ident> <offset hex from the module base> <name>
+-mc2_d_irx 0c8c read_page
+-mc2_d_irx 0fdc write_page
+-mc2_d_irx 0a98 erase_block
+-mc2_d_irx 13a8 get_specs
+-mc2_d_irx 0650 init_card
+-mc2_d_irx 164c probe
+-mc2_d_irx 08d8 probe_f3
++mc2_d_irx 0cac read_page
++mc2_d_irx 0ffc write_page
++mc2_d_irx 0ab8 erase_block
++mc2_d_irx 13c8 get_specs
++mc2_d_irx 0670 init_card
++mc2_d_irx 166c probe
++mc2_d_irx 08f8 probe_f3
+ sio2d_irx 0978 probe_pad
+ sio2d_irx 0a1c probe_card
+-libsd_irx 456c sceSdInit
+-libsd_irx 3670 sceSdSetParam
+-libsd_irx 36cc sceSdGetParam
+-libsd_irx 372c sceSdSetSwitch
+-libsd_irx 3764 sceSdGetSwitch
+-libsd_irx 379c sceSdSetAddr
+-libsd_irx 3800 sceSdGetAddr
+-libsd_irx 3cbc sceSdSetCoreAttr
+-libsd_irx 18a0 sceSdVoiceTrans
+-libsd_irx 1c30 sceSdBlockTrans
+-libsd_irx 1af0 sceSdVoiceTransStatus
+-libsd_irx 1e4c sceSdBlockTransStatus
+-libsd_irx 0c3c sceSdSetEffectAttr
+-libsd_irx 3e3c sceSdSetTransIntrHandler
+-libsd_irx 0984 sceSdSetEffectWorkArea
++libsd_irx 48e4 sceSdInit
++libsd_irx 39a0 sceSdSetParam
++libsd_irx 39fc sceSdGetParam
++libsd_irx 3a5c sceSdSetSwitch
++libsd_irx 3a94 sceSdGetSwitch
++libsd_irx 3acc sceSdSetAddr
++libsd_irx 3b30 sceSdGetAddr
++libsd_irx 3fec sceSdSetCoreAttr
++libsd_irx 1890 sceSdVoiceTrans
++libsd_irx 1c70 sceSdBlockTrans
++libsd_irx 1b10 sceSdVoiceTransStatus
++libsd_irx 2024 sceSdBlockTransStatus
++libsd_irx 0c2c sceSdSetEffectAttr
++libsd_irx 416c sceSdSetTransIntrHandler
++libsd_irx 097c sceSdSetEffectWorkArea
+ sio2man_irx 0000 ctrl_set
+ sio2man_irx 0014 ctrl_get
+-libsd_irx 1560 bus_setup
++libsd_irx 1550 bus_setup
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/PS2Recomp/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+@@ -1,5 +1,6 @@
+ #include "Common.h"
+ #include "RPC.h"
++#include "../Stubs/SIF.h"
+ #include "../../ps2_iop_transport.h"
+ 
+ // GOW-Port: puts the runtime's guest RAM pools (RPC packets/servers, TLS, boot mode) right below `top` and returns
+@@ -980,34 +981,7 @@
+ 
+     void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        uint32_t cid = getRegU32(ctx, 4);
+-        uint32_t packetAddr = getRegU32(ctx, 5);
+-        uint32_t packetSize = getRegU32(ctx, 6);
+-        uint32_t srcExtra = getRegU32(ctx, 7);
+-
+-        uint32_t sp = getRegU32(ctx, 29);
+-        uint32_t destExtra = 0;
+-        uint32_t sizeExtra = 0;
+-        readStackU32(rdram, sp, 0x10, destExtra);
+-        readStackU32(rdram, sp, 0x14, sizeExtra);
+-
+-        if (sizeExtra > 0 && srcExtra && destExtra)
+-        {
+-            rpcCopyToRdram(rdram, destExtra, srcExtra, sizeExtra);
+-        }
+-
+-        static int logCount = 0;
+-        if (logCount < 5)
+-        {
+-            RUNTIME_LOG("[sceSifSendCmd] cid=0x" << std::hex << cid
+-                                                 << " packet=0x" << packetAddr
+-                                                 << " psize=0x" << packetSize
+-                                                 << " extra=0x" << destExtra << std::dec << std::endl);
+-            ++logCount;
+-        }
+-
+-        // Return non-zero on success.
+-        setReturnS32(ctx, 1);
++        ps2_stubs::sceSifSendCmd(rdram, ctx, runtime); // Kernel/Stubs/SIF.cpp: delivers the packet to the IOP handler
+     }
+ 
+     void sceRpcGetPacket(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

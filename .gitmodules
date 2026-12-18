@@ -13,3 +13,9 @@
 [submodule "upstream/mcdub3-nx"]
 	path = upstream/mcdub3-nx
 	url = https://github.com/laureladastra/mcdub3-nx
+[submodule "upstream/ZarathosRecomp"]
+	path = upstream/ZarathosRecomp
+	url = https://github.com/johnatan28/ZarathosRecomp.git
+[submodule "upstream/ghost-rider-pc"]
+	path = upstream/ghost-rider-pc
+	url = https://github.com/otavix010/ghost-rider-pc.git

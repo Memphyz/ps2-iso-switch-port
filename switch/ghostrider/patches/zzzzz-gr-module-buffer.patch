@@ -1,0 +1,106 @@
+Ghost Rider: sceSifLoadModuleBuffer reads the module from the IOP's memory, where the game sent it (the Bink player's own module).
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp b/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp
+--- a/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -968,6 +968,12 @@
+             std::string ident;
+             for (char c : module.name)
+                 ident += std::isalnum(static_cast<unsigned char>(c)) ? static_cast<char>(std::tolower(static_cast<unsigned char>(c))) : '_';
++            // A module loaded from a buffer has no name: the compiled form's, for the overrides below.
++            size_t knownCount = 0;
++            const IopNativeModule *known = iopNativeModules(knownCount);
++            for (size_t i = 0; i < knownCount; ++i)
++                if (known[i].base == lo && known[i].textSize == module.textSize && known[i].hash == hash)
++                    ident = known[i].name;
+             static const char *dumpDir = std::getenv("PS2X_IOP_DUMP_MODULES");
+             if (dumpDir)
+             {
+@@ -994,7 +1000,7 @@
+                 if (table[i].base == lo && table[i].textSize == module.textSize && table[i].hash == hash)
+                 {
+                     nativeRanges.push_back({lo, lo + module.textSize, &table[i]});
+-                    out << "[IOP] native code for " << module.name;
++                    out << "[IOP] native code for " << module.name << " (" << ident << ")";
+                     log(LogLevel::Info, out.str());
+                     return;
+                 }
+@@ -1017,8 +1023,25 @@
+         ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
+         {
+             std::vector<uint8_t> image;
+-            if (!IopModuleLoader::readElfFromGuest(host, guestAddress, image))
++            // sceSifLoadModuleBuffer takes an address of the IOP: the EE sent the module there with SifSetDma. An EE address
++            // (a runtime call made before the copy) is the fallback.
++            const auto fromIop = [&](uint32_t address, void *destination, size_t size)
++            {
++                if (static_cast<uint64_t>(physicalAddress(address)) + size > kRamSize)
++                    return false;
++                for (size_t i = 0; i < size; ++i)
++                    static_cast<uint8_t *>(destination)[i] = memory.read8(address + static_cast<uint32_t>(i));
++                return true;
++            };
++            const auto fromEe = [&](uint32_t address, void *destination, size_t size)
++            { return host.readGuest(address, destination, size); };
++            if (!IopModuleLoader::readElf(fromIop, guestAddress, image) && !IopModuleLoader::readElf(fromEe, guestAddress, image))
++            {
++                std::ostringstream out;
++                out << "[IOP] no IRX at 0x" << std::hex << guestAddress;
++                log(LogLevel::Warning, out.str());
+                 return {true, -1, -1};
++            }
+             std::ostringstream tag;
+             tag << "buffer@0x" << std::hex << guestAddress;
+             return loadImage(tag.str(), image, arguments, argumentSize);
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/services/iop_module_loader.cpp b/PS2Recomp/ps2xIOP/src/emulator/services/iop_module_loader.cpp
+--- a/PS2Recomp/ps2xIOP/src/emulator/services/iop_module_loader.cpp
++++ b/PS2Recomp/ps2xIOP/src/emulator/services/iop_module_loader.cpp
+@@ -320,10 +320,10 @@
+         return ok;
+     }
+ 
+-    bool IopModuleLoader::readElfFromGuest(IopHost &host, uint32_t guestAddress, std::vector<uint8_t> &bytes)
++    bool IopModuleLoader::readElf(const std::function<bool(uint32_t, void *, size_t)> &read, uint32_t guestAddress, std::vector<uint8_t> &bytes)
+     {
+         Elf32Ehdr header{};
+-        if (!host.readGuest(guestAddress, &header, sizeof(header)) || !validElfHeader(header))
++        if (!read(guestAddress, &header, sizeof(header)) || !validElfHeader(header))
+             return false;
+ 
+         uint64_t required = sizeof(header);
+@@ -334,7 +334,7 @@
+             return false; // Should we log an error here? TODO check later
+ 
+         bytes.resize(static_cast<size_t>(required));
+-        if (!host.readGuest(guestAddress, bytes.data(), bytes.size()))
++        if (!read(guestAddress, bytes.data(), bytes.size()))
+             return false;
+ 
+         if (header.shnum != 0u && header.shentsize >= sizeof(Elf32Shdr))
+@@ -364,7 +364,7 @@
+             return false;
+ 
+         bytes.resize(static_cast<size_t>(required));
+-        return host.readGuest(guestAddress, bytes.data(), bytes.size());
++        return read(guestAddress, bytes.data(), bytes.size());
+     }
+ 
+     IopImageLoadResult IopModuleLoader::load(std::span<const uint8_t> image, IopMemory &memory, uint32_t moduleCursor)
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/services/iop_module_loader.h b/PS2Recomp/ps2xIOP/src/emulator/services/iop_module_loader.h
+--- a/PS2Recomp/ps2xIOP/src/emulator/services/iop_module_loader.h
++++ b/PS2Recomp/ps2xIOP/src/emulator/services/iop_module_loader.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <functional>
+ #include <cstdint>
+ #include <span>
+ #include <string_view>
+@@ -43,7 +44,7 @@
+     {
+     public:
+         [[nodiscard]] static bool readWholeHostFile(IopHost &host, std::string_view guestPath, std::vector<uint8_t> &bytes);
+-        [[nodiscard]] static bool readElfFromGuest(IopHost &host, uint32_t guestAddress, std::vector<uint8_t> &bytes);
++        [[nodiscard]] static bool readElf(const std::function<bool(uint32_t, void *, size_t)> &read, uint32_t address, std::vector<uint8_t> &bytes);
+         [[nodiscard]] static IopImageLoadResult load(std::span<const uint8_t> image, IopMemory &memory, uint32_t moduleCursor);
+     };
+ }

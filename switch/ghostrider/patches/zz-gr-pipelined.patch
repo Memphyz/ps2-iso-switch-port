@@ -1,0 +1,266 @@
+Ghost Rider: the game does not wait for the GS pipeline (GOW_GS_PIPELINED), and one FXAA target for 447 and 448 lines.
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -10,6 +10,7 @@
+ #include "ps2_log.h"
+ #include "runtime/ps2_perf.h"
+ #include "runtime/ps2_memory.h"
++#include "runtime/gow_logic_present.h"
+ #include <atomic>
+ #include <algorithm>
+ #include <chrono>
+@@ -1001,10 +1002,15 @@
+     // Flush aqui anularia la asincronia; las lecturas y FINISH conservan su barrera.
+     // gow-native-pc (patch 66): a pending run must be in the FIFO before the present request; flush it under the state
+     // lock only (never hold it across the whole present) and in the same order the other callers use (state -> lifetime).
+-    {
+-        std::lock_guard<std::recursive_mutex> runLock(m_stateMutex);
+-        flushRun();
+-    }
++    // Ghost Rider (zz-gr-pipelined.patch): the request is built again here and, with GOW_ASYNC_PRESENT, queued under the
++    // same lock. Between the two the GS stage could pass a flip and draw the next frame over the buffer asked for.
++    std::unique_lock<std::recursive_mutex> runLock(m_stateMutex);
++    if (m_privRegs)
++        request = buildPresentationRequestUnlocked();
++    flushRun();
++    static const bool holdState = [] { const char *v = std::getenv("GOW_ASYNC_PRESENT"); return v && v[0] == '1'; }();
++    if (!holdState)
++        runLock.unlock();
+     {
+         std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+         // Switch port (switch/gow/patches/async-ram-present.patch): GOW_ASYNC_PRESENT=1 queues a RAM presentation behind the
+@@ -1042,6 +1048,8 @@
+             });
+             return;
+         }
++        if (runLock.owns_lock())
++            runLock.unlock();
+         if (m_backend)
+         {
+             shared = m_backend->UsesSharedPresentation();
+@@ -1184,6 +1192,8 @@
+ // gow-native-pc (patch 40): markers the GS worker queues between GIF packets (ps2_memory.cpp, pushStageMarker):
+ // 1 = the display registers the game wrote, applied now that everything before them is drawn; 2 = how many of the
+ // current job's PATH2 FINISH writes were already raised.
++void gowFrameDrawn(uint64_t frame); // ps2_memory.cpp
++
+ void GS::runtimeMarker(const uint8_t *data, uint32_t sizeBytes)
+ {
+     if (!data || sizeBytes < 8u)
+@@ -1192,6 +1202,15 @@
+     std::memcpy(&type, data, sizeof(type));
+     if (type == 2u)
+         std::memcpy(&m_finishSuppress, data + 8, sizeof(m_finishSuppress));
++    else if (type == 3u && sizeBytes >= 16u)
++    {
++        uint64_t frame = 0u;
++        std::memcpy(&frame, data + 8, sizeof(frame));
++        if (frame == 0u)
++            gow_logic_present::noteFlip(); // the display registers of a flip are in place, and its frame is drawn
++        else
++            gowFrameDrawn(frame);
++    }
+     else if (type == 1u && m_privRegs && sizeBytes >= 8u + 7u * sizeof(uint64_t))
+     {
+         uint64_t r[7];
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_host_present.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_host_present.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_host_present.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_host_present.cpp
+@@ -421,7 +421,9 @@
+     if (scaler)
+     {
+         gow_vivo::cargar();
+-        const int w = static_cast<int>(sourceWidth), h = static_cast<int>(sourceHeight);
++        // an interlaced game alternates 448 and 447 lines: one target for both, not a new one per field
++        const int w = static_cast<int>(sourceWidth), h = (static_cast<int>(sourceHeight) + 1) & ~1;
++        const float targetHeight = static_cast<float>(h);
+         if (gow_vivo::fxaa.load(std::memory_order_relaxed) && gow_vivo::nitido.load(std::memory_order_relaxed) && magnified)
+         {
+             if (g_fxaaTarget.id == 0u || g_fxaaTarget.texture.width != w || g_fxaaTarget.texture.height != h)
+@@ -441,11 +443,11 @@
+                 SetTextureFilter(selected.texture, TEXTURE_FILTER_BILINEAR);
+                 BeginTextureMode(g_fxaaTarget);
+                 BeginShaderMode(*scaler);
+-                DrawTexturePro(selected.texture, source, Rectangle{0.0f, 0.0f, sourceWidth, sourceHeight}, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++                DrawTexturePro(selected.texture, source, Rectangle{0.0f, 0.0f, sourceWidth, targetHeight}, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+                 EndShaderMode();
+                 EndTextureMode();
+                 shown = g_fxaaTarget.texture;
+-                shownSource = Rectangle{0.0f, 0.0f, sourceWidth, -sourceHeight}; // render textures are stored bottom-up
++                shownSource = Rectangle{0.0f, 0.0f, sourceWidth, -targetHeight}; // render textures are stored bottom-up
+             }
+         }
+     }
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp b/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime/ps2_memory.h"
++#include "runtime/gow_logic_present.h"
+ #include "runtime/gs/gs_stage.h"
+ #include "runtime/gs/gs_display.h"
+ #include <chrono>
+@@ -933,6 +934,37 @@
+     return 0;
+ }
+ 
++// GOW_GS_PIPELINED=1 (Ghost Rider): RenderWare asks VIF1_STAT and GIF_STAT whether the frame before is done, and writes
++// GIF_MODE around every texture transfer. Each of those emptied the whole GS pipeline, so nothing ran in parallel. The
++// transfers are queued in order, so the answers are known without waiting: the paths are idle, PATH3 is masked and its
++// FIFO holds data. The display registers are queued as a marker (gsDisplayStore), so a frame is shown only once drawn.
++// gsDisplayStore(8, 0) announces a flip to the presenter once the queue gets there.
++// gsDisplayStore(0, 0) ends a frame: it waits for the end of the one before, so the game runs one frame ahead at most.
++namespace
++{
++    constexpr uint32_t kGifMode = 0x10003010u, kGifStat = 0x10003020u, kVif1Stat = 0x10003C00u;
++    // GOW_GS_PIPELINED: sum of 1 = VIF1_STAT, 2 = GIF_STAT, 4 = GIF_MODE, 8 = display registers, 16 = frame fence,
++    // 32 = FINISH raised at once, 64 = sceGsSyncPath (overrides), 128 = VIF1 FIFO writes
++    bool gsPipelined(int part)
++    {
++        static const int on = [] { const char *v = std::getenv("GOW_GS_PIPELINED"); return v ? std::atoi(v) : 0; }();
++        return (on & part) != 0;
++    }
++    std::mutex g_frameFenceMutex;
++    std::condition_variable g_frameFenceCv;
++    uint64_t g_framesQueued = 0u, g_framesDrawn = 0u;
++}
++
++// GS stage marker 3 (GS::runtimeMarker): everything the game queued before this frame's end went through the GS front end
++void gowFrameDrawn(uint64_t frame)
++{
++    {
++        std::lock_guard<std::mutex> lock(g_frameFenceMutex);
++        g_framesDrawn = std::max(g_framesDrawn, frame);
++    }
++    g_frameFenceCv.notify_all();
++}
++
+ uint32_t PS2Memory::read32(uint32_t address)
+ {
+     syncGsWorkerFor(address);
+@@ -1149,6 +1181,9 @@
+ 
+ void PS2Memory::write32(uint32_t address, uint32_t value)
+ {
++    // GIF_MODE without M3R (bit 0) changes nothing here: IMT and M3R are only mirrored in GIF_STAT
++    if (address == kGifMode && (value & 1u) == 0u && gsPipelined(4) && m_gsWorkerEnabled && !onGsWorkerThread())
++        return;
+     syncGsWorkerFor(address);
+     if (address & 3)
+     {
+@@ -1210,6 +1245,12 @@
+ 
+ void PS2Memory::write64(uint32_t address, uint64_t value)
+ {
++    if (gsPipelined(8) && m_gsEarlyFinish && m_gsWorkerEnabled && isGsDisplayRegister(address) && !onGsWorkerThread() &&
++        !ps2_gs_stage::onStageThread())
++    {
++        gsDisplayStore(address, value);
++        return;
++    }
+     syncGsWorkerFor(address);
+     if (address & 7)
+     {
+@@ -1267,6 +1308,14 @@
+ 
+ void PS2Memory::write128(uint32_t address, __m128i value)
+ {
++    // The masks and flushes RenderWare writes to VIF1 between two texture transfers take their turn in the queue
++    if (address == 0x10005000u && gsPipelined(128) && m_gsWorkerEnabled && !onGsWorkerThread() && !ps2_gs_stage::onStageThread())
++    {
++        std::vector<uint8_t> codes(16u);
++        _mm_storeu_si128(reinterpret_cast<__m128i *>(codes.data()), value);
++        deliverDma(DmaPath::Vif1, std::move(codes));
++        return;
++    }
+     syncGsWorkerFor(address);
+     if (address & 15)
+     {
+@@ -1586,6 +1635,33 @@
+ 
+ void PS2Memory::gsDisplayStore(uint32_t address, uint64_t value)
+ {
++    const bool flip = address == 8u;
++    if (address == 0u || flip)
++    {
++        if (!gsPipelined(flip ? 8 : 16) || !m_gsEarlyFinish || !m_gsWorkerEnabled)
++        {
++            if (flip)
++                gow_logic_present::noteFlip();
++            return;
++        }
++        GsWorkerJob job;
++        GsWorkerItem item;
++        item.display = true;
++        const uint64_t frame = flip ? 0u : ++g_framesQueued; // the game's thread only
++        item.data.resize(sizeof(frame));
++        std::memcpy(item.data.data(), &frame, sizeof(frame));
++        job.items.push_back(std::move(item));
++        {
++            std::lock_guard<std::mutex> lock(m_gsWorkerMutex);
++            m_gsWorkerJobs.push_back(std::move(job));
++        }
++        m_gsWorkerCv.notify_one();
++        if (flip)
++            return;
++        std::unique_lock<std::mutex> lock(g_frameFenceMutex);
++        g_frameFenceCv.wait_for(lock, std::chrono::seconds(2), [frame] { return g_framesDrawn + 1u >= frame; });
++        return;
++    }
+     GSDisplayState state = ps2_gs_display::display(*this);
+     switch (address & 0x1FFFFFFFu)
+     {
+@@ -2009,7 +2085,9 @@
+             // job ahead of the drawing. Otherwise the worker raises it when it starts the job.
+             if (job.earlyFinish != 0u)
+             {
+-                raiseNow = m_gsWorkerJobs.empty();
++                // Pipelined, always now: raised later, the game took the FINISH of one list for that of the next, and
++                // reused the buffers of lists it had not sent yet. What was sent is already copied.
++                raiseNow = gsPipelined(32) || m_gsWorkerJobs.empty();
+                 job.raiseAtStart = !raiseNow;
+             }
+             m_gsWorkerJobs.push_back(std::move(job));
+@@ -2051,7 +2129,7 @@
+ // gow-native-pc (patch 40): GS stage markers (GifPathId 0, handled by GS::processGIFPacket in drawing order).
+ namespace
+ {
+-    enum : uint32_t { kMarkerDisplay = 1u, kMarkerSuppressFinish = 2u };
++    enum : uint32_t { kMarkerDisplay = 1u, kMarkerSuppressFinish = 2u, kMarkerFrame = 3u };
+     void pushStageMarker(uint32_t type, const void *payload, uint32_t bytes)
+     {
+         uint8_t packet[8 + 7 * sizeof(uint64_t)] = {};
+@@ -2197,7 +2275,7 @@
+         const uint32_t size = static_cast<uint32_t>(item.data.size());
+         if (item.display)
+         {
+-            pushStageMarker(kMarkerDisplay, item.data.data(), size);
++            pushStageMarker(size == sizeof(uint64_t) ? kMarkerFrame : kMarkerDisplay, item.data.data(), size);
+             continue;
+         }
+         if (item.vif1)
+@@ -2280,6 +2358,9 @@
+         m_displayShadowValid = false;
+         return;
+     }
++    const uint32_t status = address & 0x1FFFFFFFu;
++    if (!isScratchpad(address) && ((status == kGifStat && gsPipelined(2)) || (status == kVif1Stat && gsPipelined(1))))
++        return; // readIORegister answers for the queue
+     if (m_gsWorkerEnabled && needsGsWorkerSync(address) && !onGsWorkerThread())
+         waitGsWorkerIdle(nullptr, address);
+ }
+@@ -2552,6 +2633,13 @@
+ 
+ uint32_t PS2Memory::readIORegister(uint32_t address)
+ {
++    if (m_gsWorkerEnabled && !onGsWorkerThread() && !ps2_gs_stage::onStageThread())
++    {
++        if (address == kGifStat && gsPipelined(2))
++            return (16u << 24) | 0x2u; // FQC full, M3P masked, no active path
++        if (address == kVif1Stat && gsPipelined(1))
++            return 0u;
++    }
+     syncGsWorkerFor(address);
+     size_t timerIndex = 0u;
+     uint32_t timerOffset = 0u;

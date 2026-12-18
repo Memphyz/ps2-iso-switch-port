@@ -1,0 +1,25 @@
+diff --git a/PS2Recomp/ps2xRecomp/src/lib/mmi_translation_helpers.cpp b/PS2Recomp/ps2xRecomp/src/lib/mmi_translation_helpers.cpp
+--- a/PS2Recomp/ps2xRecomp/src/lib/mmi_translation_helpers.cpp
++++ b/PS2Recomp/ps2xRecomp/src/lib/mmi_translation_helpers.cpp
+@@ -225,17 +225,18 @@
+ 
+     std::string CodeGenerator::translatePMFHLInstruction(const Instruction &inst)
+     {
++        // HI and LO are 128 bits: the upper halves (hi1, lo1) fill the upper half of the result.
+         uint8_t subfunc = inst.sa;
+         switch (subfunc)
+         {
+         case PMFHL_LW:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_LW(ctx->hi, ctx->lo));", inst.rd);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_set_epi32((int32_t)ctx->hi1, (int32_t)ctx->lo1, (int32_t)ctx->hi, (int32_t)ctx->lo));", inst.rd);
+         case PMFHL_UW:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_UW(ctx->hi, ctx->lo));", inst.rd);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_set_epi32((int32_t)(ctx->hi1 >> 32), (int32_t)(ctx->lo1 >> 32), (int32_t)(ctx->hi >> 32), (int32_t)(ctx->lo >> 32)));", inst.rd);
+         case PMFHL_SLW:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_SLW(ctx->hi, ctx->lo));", inst.rd);
+         case PMFHL_LH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_LH(ctx->hi, ctx->lo));", inst.rd);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_set_epi16((int16_t)(ctx->hi1 >> 32), (int16_t)ctx->hi1, (int16_t)(ctx->lo1 >> 32), (int16_t)ctx->lo1, (int16_t)(ctx->hi >> 32), (int16_t)ctx->hi, (int16_t)(ctx->lo >> 32), (int16_t)ctx->lo));", inst.rd);
+         case PMFHL_SH:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_SH(ctx->hi, ctx->lo));", inst.rd);
+         default:

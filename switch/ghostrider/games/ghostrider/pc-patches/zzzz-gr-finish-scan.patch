@@ -1,0 +1,19 @@
+Ghost Rider (from the God of War II port): the scan for PATH2 FINISH writes skips PACKED payloads whose tag names no A+D register
+(4.8% of the game's thread on the Switch, in RHOD10).
+
+--- a/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -2131,7 +2131,12 @@
+                 const uint32_t nloop = static_cast<uint32_t>(tag & 0x7FFFu);
+                 const uint32_t flg = static_cast<uint32_t>((tag >> 58) & 3u);
+                 const uint32_t nreg = static_cast<uint32_t>(tag >> 60) == 0u ? 16u : static_cast<uint32_t>(tag >> 60);
+-                if (flg == 0u) // PACKED: one qword per register; A+D (0xE) carries the register address
++                // Registers that are A+D (nibble 0xE): with none, a PACKED payload cannot hold a FINISH and is skipped whole.
++                const uint64_t used = nreg == 16u ? regs : regs | (~0ull << (4u * nreg));
++                const uint64_t ad = used ^ 0xEEEEEEEEEEEEEEEEull;
++                if (flg == 0u && !((ad - 0x1111111111111111ull) & ~ad & 0x8888888888888888ull))
++                    q += nloop * nreg * 16u;
++                else if (flg == 0u) // PACKED: one qword per register; A+D (0xE) carries the register address
+                 {
+                     for (uint32_t l = 0; l < nloop && q + 16u <= pos + bytes; ++l)
+                         for (uint32_t r = 0; r < nreg && q + 16u <= pos + bytes; ++r, q += 16u)

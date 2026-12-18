@@ -79,7 +79,7 @@ Armadilhas encontradas nesse caminho:
 - **Aplique em lote e meça uma vez.** A/B por item, com variação de 5-8% entre partidas e ~40 min por rodada, consumiu horas sem conclusão. Juntar tudo o que a análise sustenta e medir uma vez no fim deu o maior salto da noite.
 - **Prioridade maior só para thread que bloqueia.** O Horizon não reparte o núcleo entre threads de mesma prioridade, então subir a da etapa crítica parece ganho fácil (`NX_THREAD_PRIO`). No God of War, a VU1 a 0x2B (uma acima das outras, 0x2C) dividia o núcleo 1 com o EE, gira à espera de pacotes e deixou o áudio mudo por segundos no navio. Antes de manter uma prioridade, confira se toda thread de saída (áudio, apresentação) segue sendo chamada.
 - **`threadCreate` da libnx não passa pela numeração do `nx_threads`.** Threads auxiliares do porte criadas direto na libnx não deslocam o núcleo e a prioridade que `NX_THREAD_CORES` dá às threads do upstream (pela ordem de criação). Use `switch/gow/src/side_thread.h` para elas.
-- **O núcleo 3 existe.** (O teste abaixo foi feito com a trava de quadros presa a um relógio atrasado: o "não mudou" não vale como conclusão.) Com `highest_cpu_id` 3 no NPDM (`main.npdm` no exefs), o jogo pode criar threads no núcleo 3, que o sistema usa para os serviços. No God of War, mover uma etapa para lá não mudou a taxa.
+- **O núcleo 3 existe** (no Ghost Rider, o estágio do GS foi para ele, liberando um núcleo para a VU1). (O teste abaixo foi feito com a trava de quadros presa a um relógio atrasado: o "não mudou" não vale como conclusão.) Com `highest_cpu_id` 3 no NPDM (`main.npdm` no exefs), o jogo pode criar threads no núcleo 3, que o sistema usa para os serviços. No God of War, mover uma etapa para lá não mudou a taxa.
 - **Intervalo de swap 2 no host** (`eglSwapInterval`) libera trava e GPU para a etapa de render, mas só vale quando o host apresenta mais vezes que o jogo troca de quadro.
 
 - **Meça fora da primeira fase.** O código nativo de VU1 vem dos microprogramas gravados, e o que não foi gravado cai no interpretador, dezenas de vezes mais lento. No PC um JIT esconde isso. No God of War só o convés estava coberto. Se uma fase é muito mais lenta que outra, procure `stepInterpreted` no perfil antes de otimizar, e capture todas as fases ([como](../jogos/god-of-war/desempenho.md#microprogramas-sem-código-nativo-2026-12-13-tarde)).
@@ -109,6 +109,10 @@ Sintoma: 0,5 a 0,9 s parado quando o jogo carrega dezenas ou centenas de textura
 1. **Um buffer temporário por nível de textura.** `nvc0_miptree_transfer_map` chama `nouveau_bo_new`, que aloca, muda o atributo da memória, mapeia na GPU e zera; depois tudo é desfeito. Solução: `switch/mc3/src/nx_bo.c` guarda esses buffers e os reaproveita. Uma contagem de referências igual a 1 quer dizer que só o depósito o tem, e `nouveau_bo_map` espera a GPU. Reduziu a travada quase pela metade.
 2. **BGRA para RGBA texel por texel** (`convert_ubyte`, 85% do `glTexImage2D`). Solução: trocar com NEON antes e entregar RGBA.
 3. **Chamadas síncronas.** Com a glthread, toda chamada que lê memória do app espera a fila esvaziar. Solução: copiar os texels e pôr o envio na fila do driver. Sozinha não reduz a travada grande, só a muda de thread.
+
+### Quando o jogo cria texturas o tempo todo (Ghost Rider, 2026-12-17)
+
+O depósito acima cobre só os buffers de envio. Um jogo de PS2 troca centenas de texturas por quadro, e aí a memória da própria textura também custa. `switch/ghostrider/src/nx_bo.cpp` guarda os dois tipos, separados por tamanho, tipo de memória e *tiling*, e descobre que uma memória ficou livre interceptando `nouveau_bo_ref` (contagem 1 = só o depósito a tem). Antes de depender dele, reduza as criações: procure a imagem pelo conteúdo, não pelo endereço, e defina `GL_TEXTURE_MAX_LEVEL = 0` em texturas sem mipmap, ou o Mesa refaz cada uma no primeiro desenho.
 
 ## Lock global do guest: acordar só o próximo (xboxrecomp, 2026-12-16)
 
@@ -202,7 +206,21 @@ Armadilhas do GCC hospedado no Windows:
 - **O profiler de chamadas indiretas do libgcov derruba o jogo.** Ele guarda o estado em variáveis thread-local, e com o modelo de TLS do build (`-mtp=soft`, local-exec) dá Data Abort em `__gcov_indirect_call_profiler_body`. Use `-fno-profile-values` (só contagem de arestas).
 - **Não instrumente o código que roda antes do `main`.** Com alocador, threads, caminhos e startup instrumentados, o build instrumentado ficou em tela preta, sem nem abrir o log. O CMake tira a instrumentação desses arquivos (`-fno-profile-arcs` por arquivo).
 - **Os contadores não são atômicos.** Threads disputam os mesmos contadores, e o build `use` para com `corrupted profile info: number of executions for edge ... thought to be -1`. Compile o `use` com `-fprofile-correction`, ou o `generate` com `-fprofile-update=atomic` (mais lento para treinar).
+- **Treine com todo tipo de cena.** O perfil do Ghost Rider feito só na primeira fase deixou a moto e os chefes com os palpites do compilador. Os contadores se somam no cartão entre uma abertura e outra, então basta abrir várias fases seguidas (`switch/ghostrider/tools/pgo_train.sh 240 1_1 1B_1 ...`).
 - **Itere sem PGO e deixe o PGO para o build final.** Com o PGO, qualquer mudança de flag recompila tudo (~45 min no God of War), e o perfil fica velho a cada mudança no código gerado.
+
+### Antes de trocar a thread do driver, conte os desenhos (Ghost Rider, 2026-12-17)
+
+Com a thread de OpenGL a 91% e o custo espalhado pelo Mesa, a saída conhecida era a *glthread*. Mas ela só muda o trabalho de núcleo, e os outros dois já estavam ocupados. A sequência de estados de um quadro mostrou que dois terços dos desenhos eram a mesma malha alternando entre duas passadas. Juntar passadas que dão a mesma imagem reduz o trabalho em todos os núcleos. Ordem sugerida: motivo do fim de cada lote (`GOW_GS_BATCH_STATS=1`), sequência de um quadro, e só então a glthread.
+
+Outras lições do mesmo jogo:
+
+- **Extraia o microcódigo do executável** em vez de capturar jogando (`vu1_programs.py`): é completo e leva segundos.
+- **Junte pelo laço, não pelo programa.** Passar de um trecho nativo a outro custa ~1 µs na VU1; o que importa é que nenhum laço atravesse a fronteira. Componentes fortemente conexos do grafo de blocos acham esses laços sem inchar o código.
+- **Acorde só quem dorme.** Um `notify` por item, com a outra thread já acordada, é uma chamada ao kernel jogada fora.
+- **Procure o recurso de desenvolvimento.** Muitos jogos deixam no executável a leitura de um arquivo de partida (`start.cfg` aqui). Abrir qualquer fase direto trocou horas de jogo por uma volta automática em todas elas.
+- **Uma trava tomada a cada chamada precisa de caminho sem mutex.** A do OpenGL virou uma palavra atômica; e quem faz um lote a toma uma vez, com as chamadas só aninhando.
+- **O laço do despachante não pode alocar.** `std::deque` vazio já aloca na libstdc++; numa volta que roda milhares de vezes por quadro isso virou um sexto do carregamento.
 
 ## GPU
 

@@ -1,0 +1,153 @@
+Ghost Rider: masked PATH3 transfers as RenderWare uses them. GIF_STAT reports the FIFO level (FQC), and a short
+MSKPATH3 window lets one GS packet through instead of everything that is waiting (PS2X_TRACE_PATH3=<n> logs them).
+
+diff --git a/PS2Recomp/ps2xRuntime/include/runtime/ps2_memory.h b/PS2Recomp/ps2xRuntime/include/runtime/ps2_memory.h
+--- a/PS2Recomp/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -487,6 +487,9 @@
+     std::vector<uint8_t> m_vif1DirectPayload; // como máximo 65536 QW (1 MiB)
+     void submitVif1DirectPayload(const uint8_t *data, uint32_t sizeBytes, bool directHl);
+     std::vector<std::vector<uint8_t>> m_path3MaskedFifo;
++    size_t m_path3MaskedOffset = 0u;   // bytes of the first entry already released by releaseMaskedPath3Packet
++    bool m_path3WindowPending = false; // PATH3 was just unmasked and only NOPs followed in the VIF1 stream
++    void releaseMaskedPath3Packet();
+ 
+     struct GsWorkerItem
+     {
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp b/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -369,6 +369,8 @@
+     m_codeRegions.clear();
+     m_path3Masked = false;
+     m_path3MaskedFifo.clear();
++    m_path3MaskedOffset = 0u;
++    m_path3WindowPending = false;
+     // GOW-Port: descartar cualquier DIRECT incompleto al inicializar VIF1.
+     m_vif1DirectBytesRemaining = 0u;
+     m_vif1DirectHl = false;
+@@ -2363,8 +2365,9 @@
+ 
+     for (const auto &packet : m_path3MaskedFifo)
+     {
+-        if (packet.size() >= 16u)
+-            emit(packet.data(), static_cast<uint32_t>(packet.size()));
++        if (packet.size() >= m_path3MaskedOffset + 16u)
++            emit(packet.data() + m_path3MaskedOffset, static_cast<uint32_t>(packet.size() - m_path3MaskedOffset));
++        m_path3MaskedOffset = 0u;
+     }
+     m_path3MaskedFifo.clear();
+ 
+@@ -2372,6 +2375,45 @@
+         m_gifArbiter->drain();
+ }
+ 
++// The GIF looks at the PATH3 mask between GS packets (GIF tags up to one with EOP). A VIF1 list that unmasks PATH3 for a
++// few NOPs lets exactly one packet through: RenderWare sends every texture of a frame in one masked transfer and opens
++// such a window before the geometry that uses each of them. Releasing everything at once would overwrite the textures.
++void PS2Memory::releaseMaskedPath3Packet()
++{
++    size_t count = 0u;
++    bool done = false;
++    while (count < m_path3MaskedFifo.size() && !done)
++    {
++        const std::vector<uint8_t> &data = m_path3MaskedFifo[count];
++        const size_t begin = m_path3MaskedOffset;
++        size_t end = begin;
++        while (end + 16u <= data.size() && !done)
++        {
++            uint64_t tag;
++            std::memcpy(&tag, data.data() + end, sizeof(tag));
++            const size_t loops = tag & 0x7FFFu, regs = (tag >> 60) ? (tag >> 60) : 16u;
++            const uint32_t format = (tag >> 58) & 3u;
++            end += 16u + (format == 0u ? loops * regs : format == 1u ? (loops * regs + 1u) / 2u : loops) * 16u;
++            done = (tag & 0x8000u) != 0u;
++        }
++        end = std::min(end, data.size());
++        if (end > begin && m_gifArbiter)
++            m_gifArbiter->submit(GifPathId::Path3, data.data() + begin, static_cast<uint32_t>(end - begin), false);
++        else if (end > begin && m_gifPacketCallback)
++            m_gifPacketCallback(data.data() + begin, static_cast<uint32_t>(end - begin));
++        if (data.size() - end >= 16u)
++        {
++            m_path3MaskedOffset = end;
++            break;
++        }
++        m_path3MaskedOffset = 0u;
++        ++count;
++    }
++    m_path3MaskedFifo.erase(m_path3MaskedFifo.begin(), m_path3MaskedFifo.begin() + static_cast<std::ptrdiff_t>(count));
++    if (m_gifArbiter)
++        m_gifArbiter->drain();
++}
++
+ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately, bool path2DirectHl)
+ {
+     // gow-native-pc (patch 77, GOW_GS_ASYNC_SUBMIT=1): a PATH1 packet from the VU1 thread is queued for the GS worker
+@@ -2568,6 +2610,16 @@
+                (m_path3Masked ? 0x2u : 0u) |
+                (mode & 0x4u) |
+                (ctrl & 0x8u);
++        // FQC: quadwords waiting in the 16 entry GIF FIFO. RenderWare starts a PATH3 transfer with PATH3 masked and
++        // polls this until the first data got there before it starts the VIF1 list that lets it through.
++        size_t queued = 0u, skip = m_path3MaskedOffset;
++        for (const auto &packet : m_path3MaskedFifo)
++        {
++            if ((queued += (packet.size() - skip) / 16u) >= 16u)
++                break;
++            skip = 0u;
++        }
++        stat = (stat & ~0x1F000000u) | (static_cast<uint32_t>(std::min<size_t>(queued, 16u)) << 24);
+         return stat;
+     }
+ 
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/PS2Recomp/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -471,6 +471,11 @@
+         {
+             continue;
+         }
++        if (m_path3WindowPending && opcode != VIF_MSKPATH3)
++        {
++            m_path3WindowPending = false; // not a window: PATH3 stays open
++            flushMaskedPath3Packets();
++        }
+         else if (opcode == VIF_STCYCL)
+         {
+             vif1_regs.cycle = imm;
+@@ -516,9 +521,22 @@
+         {
+             // VIF command docs: MSKPATH3 uses IMMEDIATE bit 15.
+             const bool wasMasked = m_path3Masked;
++            static int traceMask = [] { const char *v = std::getenv("PS2X_TRACE_PATH3"); return v ? std::atoi(v) : 0; }();
++            if (traceMask > 0 && traceMask--)
++            {
++                std::fprintf(stderr, "[path3] mask=%u at %u/%u queued=%zu next", unsigned((imm >> 15) & 1u), pos, sizeBytes, m_path3MaskedFifo.size());
++                for (uint32_t i = 0; i < 12u && pos + i * 4u + 4u <= sizeBytes; ++i)
++                {
++                    uint32_t word;
++                    std::memcpy(&word, data + pos + i * 4u, 4u);
++                    std::fprintf(stderr, " %08x", word);
++                }
++                std::fprintf(stderr, "\n");
++            }
+             m_path3Masked = (imm & 0x8000u) != 0u;
+-            if (wasMasked && !m_path3Masked)
+-                flushMaskedPath3Packets();
++            m_path3WindowPending = !m_path3Masked && (wasMasked || m_path3WindowPending) && !m_path3MaskedFifo.empty();
++            if (wasMasked && m_path3WindowPending)
++                releaseMaskedPath3Packet();
+             continue;
+         }
+         else if (opcode == VIF_MARK)
+@@ -1017,4 +1035,9 @@
+             continue;
+         }
+     }
++    if (m_path3WindowPending)
++    {
++        m_path3WindowPending = false;
++        flushMaskedPath3Packets();
++    }
+ }

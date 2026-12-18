@@ -1,0 +1,42 @@
+# Game profile: Ghost Rider (PS2, NTSC-U, SLUS-21306 v1.01) for gow-native-pc's pipeline.
+# Copy it over games/ghostrider/game.toml in build/gr-pc (docs/jogos/ghost-rider/build.md).
+# The function map comes from upstream/ZarathosRecomp, made for this exact executable.
+id = "ghostrider"
+title = "Ghost Rider"
+status = "in-progress"
+
+[executable]
+name = "SLUS_213.06"
+serial = "SLUS-21306"
+crc = "FA6D7EEA"
+text_sha1 = "d04e25c3e962e8127f37befa46bcf1534317fa2e" # whole ELF: 727134733512c3c03c7a3f87a7094082330a90c5
+
+[runtime]
+# relative to build/gr-pc/engine/runtime
+recompiler_template = "../../../../switch/ghostrider/games/ghostrider/recomp.template.toml"
+function_map = "../../../../switch/ghostrider/games/ghostrider/funcmap.csv"
+overrides = ["../../../../switch/ghostrider/games/ghostrider/ghostrider_overrides.cpp"]
+vu1_generator = "tools/vu1/generar_vu1.cpp"
+vu1_native_generator = "../../../../switch/ghostrider/tools/pc_vu1n_gen.py"
+vu1_native_heads = "../../../../switch/ghostrider/games/ghostrider/vu1n_heads.txt"
+iop_native_generator = "tools/iop/iopn_gen.py"
+
+[disc]
+toc = ""
+paks = []
+iop_modules_dir = "IOP_MOD"
+text_files = []
+
+[build]
+unity_batch = 16
+
+[optimize]
+seconds = 300
+pad_script = "15:start"
+
+[[editions]]
+id = "usa"
+kind = "original"
+language = "en"
+label = "English (USA)"
+elf_crc = "FA6D7EEA"

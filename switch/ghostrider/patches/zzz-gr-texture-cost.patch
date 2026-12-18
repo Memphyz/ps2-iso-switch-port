@@ -1,0 +1,860 @@
+Ghost Rider: cheaper textures. One level each, valid ones indexed by page, hashes of the image's own blocks, palettes by colour.
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
+@@ -44,6 +44,10 @@
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
++#ifdef __SWITCH__
++extern "C" void gow_gl_lock(void);
++extern "C" void gow_gl_unlock(void);
++#endif
+ #if defined(_M_X64) || defined(__x86_64__) // gow-native-pc (patch 62): GOW_GS_COST=1 timing
+ #if defined(_MSC_VER)
+ #include <intrin.h>
+@@ -560,6 +564,8 @@
+         uint32_t dirtyLo = ~0u, dirtyHi = 0u;
+         uint64_t imageHash = 0; // Switch port: srcHash of what the GL image holds now, for swapImage
+         bool imageHashed = false;
++        uint32_t indexStamp = 0; // of its entries in validByPage
++        uint64_t imageKey = 0, imageKind = 0; // Ghost Rider: of the GL image, see owners
+     };
+ 
+     struct RenderTarget
+@@ -680,6 +686,22 @@
+     std::unique_ptr<uint16_t[]> meshIndices;
+     uint32_t meshNv = 0, meshNi = 0;
+     float meshMaxX = 0.0f, meshMaxY = 0.0f;
++    // Ghost Rider: the palette the pending meshes were sent with, and the glow passes over them (submitMesh)
++    std::array<uint16_t, 512> meshClut{};
++    uint64_t meshClutHash = 0;
++    uint32_t tailNv = 0, tailNi = 0; // where the last pending mesh starts
++    bool tailOpen = false;           // it has no glow pass (yet)
++    struct
++    {
++        std::unique_ptr<GSMeshVertex[]> vertices;
++        std::unique_ptr<uint16_t[]> indices;
++        uint32_t nv = 0, ni = 0;
++        GSDrawState state{};
++        std::array<uint16_t, 512> clut{};
++        uint64_t hash = 0;
++    } glow;
++    uint64_t glowPairs = 0;
++    const bool pairOn = [] { const char *v = std::getenv("GOW_GS_PAIR"); return !(v && v[0] == '0'); }();
+     GLuint meshVao = 0, meshClampVbo = 0;
+     GLint locUvMul = -1, locZFlip = -1;
+     GLint locSwBlend = -1, locColClamp = -1, locAbcd = -1, locFix = -1, locZAlias = -1, locZAliasWrite = -1, locZAliasMax = -1;
+@@ -1023,6 +1045,8 @@
+             g.BindBuffer(kArrayBuffer, vbo);
+             meshVertices = std::make_unique<GSMeshVertex[]>(kMeshVertexCap);
+             meshIndices = std::make_unique<uint16_t[]>(kMeshIndexCap);
++            glow.vertices = std::make_unique<GSMeshVertex[]>(kMeshVertexCap);
++            glow.indices = std::make_unique<uint16_t[]>(kMeshIndexCap);
+         }
+         buildTables();
+         {
+@@ -1134,12 +1158,14 @@
+         const uint32_t rows = static_cast<uint32_t>((data.size() + 2047u) / 2048u);
+         data.resize(static_cast<size_t>(rows) * 2048u, 0);
+         g.GenTextures(1, &tableTex);
++        singleLevel(g, tableTex);
+         g.BindTexture(kTexture2D, tableTex);
+         g.PixelStorei(kUnpackAlignment, 1);
+         g.TexImage2D(kTexture2D, 0, 0x8234 /*R16UI*/, 2048, rows, 0, 0x8D94 /*RED_INTEGER*/, 0x1403 /*UNSIGNED_SHORT*/, data.data());
+         g.TexParameteri(kTexture2D, kTextureMinFilter, kNearest);
+         g.TexParameteri(kTexture2D, kTextureMagFilter, kNearest);
+         g.GenTextures(1, &paletteTex);
++        singleLevel(g, paletteTex);
+         g.BindTexture(kTexture2D, paletteTex);
+         g.TexImage2D(kTexture2D, 0, static_cast<GLint>(kRgba8), 256, 1, 0, kRgba, kUnsignedByte, nullptr);
+         g.TexParameteri(kTexture2D, kTextureMinFilter, kNearest);
+@@ -1186,6 +1212,7 @@
+             const uint32_t w = static_cast<uint32_t>(std::ceil(t.pxW * scale)), h = static_cast<uint32_t>(std::ceil(t.pxH * scale));
+             GLuint color = 0, fbo = 0;
+             g.GenTextures(1, &color);
++            singleLevel(g, color);
+             g.BindTexture(kTexture2D, color);
+             g.TexImage2D(kTexture2D, 0, static_cast<GLint>(kRgba8), w, h, 0, kRgba, kUnsignedByte, nullptr);
+             g.TexParameteri(kTexture2D, kTextureMinFilter, kLinear);
+@@ -1201,6 +1228,7 @@
+             {
+                 GLuint depth = 0;
+                 g.GenTextures(1, &depth);
++                singleLevel(g, depth);
+                 g.BindTexture(kTexture2D, depth);
+                 g.TexImage2D(kTexture2D, 0, static_cast<GLint>(kDepthComponent32F), w, h, 0, kDepthComponent, kFloat, nullptr);
+                 g.TexParameteri(kTexture2D, kTextureMinFilter, kNearest);
+@@ -1261,6 +1289,7 @@
+         t.glW = static_cast<uint32_t>(std::ceil(t.pxW * scale));
+         t.glH = static_cast<uint32_t>(std::ceil(t.pxH * scale));
+         g.GenTextures(1, &t.color);
++        singleLevel(g, t.color);
+         g.BindTexture(kTexture2D, t.color);
+         g.TexImage2D(kTexture2D, 0, static_cast<GLint>(kRgba8), t.glW, t.glH, 0, kRgba, kUnsignedByte, nullptr);
+         g.TexParameteri(kTexture2D, kTextureMinFilter, kLinear);
+@@ -1287,6 +1316,7 @@
+         {
+             GLuint depth = 0;
+             g.GenTextures(1, &depth);
++            singleLevel(g, depth);
+             g.BindTexture(kTexture2D, depth);
+             g.TexImage2D(kTexture2D, 0, static_cast<GLint>(kDepthComponent32F), t.glW, t.glH, 0, kDepthComponent, kFloat, nullptr);
+             g.TexParameteri(kTexture2D, kTextureMinFilter, kNearest);
+@@ -1335,6 +1365,14 @@
+         makeDepth();
+     }
+ 
++    // Ghost Rider (zzz-gr-texture-cost.patch): without it Mesa gives each texture a single level when its image comes, and
++    // at the first draw makes it again with every mipmap level, for the default GL_TEXTURE_MAX_LEVEL.
++    static void singleLevel(const Api &g, GLuint id)
++    {
++        g.BindTexture(kTexture2D, id);
++        g.TexParameteri(kTexture2D, 0x813D /*GL_TEXTURE_MAX_LEVEL*/, 0);
++    }
++
+     // ---- textures -------------------------------------------------------------------------------------------------
+     static bool isIndexed(uint8_t psm)
+     {
+@@ -1694,7 +1732,7 @@
+         }
+         tex.blockLo = t.tbp0; // set before the first decode too, so the first image also has its hash
+         tex.blockHi = t.tbp0 + spanBlocks(t.psm, t.tbw, std::max<uint32_t>(1u, s.textureHeight));
+-        if (textureSourceUnchanged(tex))
++        if (textureSourceUnchanged(tex, s))
+         {
+             ++stats.texHits;
+             return tex;
+@@ -1760,6 +1798,7 @@
+         tex.blockHi = t.tbp0 + spanBlocks(t.psm, t.tbw, tex.height);
+         if (!tex.id)
+             g.GenTextures(1, &tex.id);
++            singleLevel(g, tex.id);
+         g.BindTexture(kTexture2D, tex.id);
+         g.PixelStorei(kUnpackAlignment, 4);
+         const uint64_t incoming = static_cast<uint64_t>(tex.width) * tex.height * 4u;
+@@ -1772,7 +1811,7 @@
+         }
+         else
+             g.TexImage2D(kTexture2D, 0, static_cast<GLint>(kRgba8), tex.width, tex.height, 0, kRgba, kUnsignedByte, pixels.data());
+-        tex.valid = true;
++        markValid(tex);
+         if (textures.size() > 6000u)
+             evictOld();
+         return tex;
+@@ -1880,7 +1919,7 @@
+         }
+         tex.blockLo = t.tbp0; // set before the first decode too, so the first image also has its hash
+         tex.blockHi = t.tbp0 + spanBlocks(t.psm, t.tbw, std::max<uint32_t>(1u, s.textureHeight));
+-        if (textureSourceUnchanged(tex))
++        if (textureSourceUnchanged(tex, s))
+         {
+             ++stats.texHits;
+             return tex;
+@@ -1958,6 +1997,7 @@
+         const Api &g = gl();
+         if (!tex.id)
+             g.GenTextures(1, &tex.id);
++            singleLevel(g, tex.id);
+         g.BindTexture(kTexture2D, tex.id);
+         g.PixelStorei(kUnpackAlignment, 1);
+         const uint64_t incoming = static_cast<uint64_t>(tex.width) * tex.height;
+@@ -1972,14 +2012,16 @@
+             g.TexImage2D(kTexture2D, 0, 0x8229 /*R8*/, tex.width, tex.height, 0, 0x1903 /*RED*/, kUnsignedByte, indices.data());
+         g.TexParameteri(kTexture2D, kTextureMinFilter, kNearest);
+         g.TexParameteri(kTexture2D, kTextureMagFilter, kNearest);
+-        tex.valid = true;
++        markValid(tex);
+         if (textures.size() > 6000u)
+             evictOld();
+         return tex;
+     }
+ 
+     // 256x1 RGBA palette of the current CLUT as the draw reads it (format, offset, TEXA alpha)
+-    std::unordered_map<uint64_t, GLuint> palettes;
++    // Ghost Rider: the key has the whole CLUT, of which a 4 bit texture reads 16 entries; paletteImages has one GL texture
++    // for each set of colours.
++    std::unordered_map<uint64_t, GLuint> palettes, paletteImages;
+     GLuint paletteFor(const GSDrawState &s)
+     {
+         const GSTex0Reg &t = s.context.tex0;
+@@ -2006,14 +2048,18 @@
+         const Api &g = gl();
+         if (palettes.size() > 4096u)
+         {
+-            for (auto &kv : palettes)
++            for (auto &kv : paletteImages)
+                 g.DeleteTextures(1, &kv.second);
++            paletteImages.clear();
+             palettes.clear();
+         }
+         uint32_t colors[256];
+         store.BuildPalette(s, colors);
+-        GLuint id = 0;
++        GLuint &id = paletteImages[XXH64(colors, sizeof(colors), 0)];
++        if (id)
++            return palettes[key] = id;
+         g.GenTextures(1, &id);
++        singleLevel(g, id);
+         g.BindTexture(kTexture2D, id);
+         g.PixelStorei(kUnpackAlignment, 4);
+         g.TexImage2D(kTexture2D, 0, static_cast<GLint>(kRgba8), 256, 1, 0, kRgba, kUnsignedByte, colors);
+@@ -2026,7 +2072,7 @@
+     void reserveTexture(Texture &tex, uint64_t bytes)
+     {
+         gsReserveTextureBytes(textures, tex, textureBytes, bytes, textureBudget,
+-            [&](Texture &old) { ++textureEvictions; if (old.id) gl().DeleteTextures(1, &old.id); });
++            [&](Texture &old) { validIndexStale = true; disown(old); ++textureEvictions; if (old.id) gl().DeleteTextures(1, &old.id); });
+     }
+ 
+     void evictOld()
+@@ -2040,6 +2086,8 @@
+                 ++textureEvictions;
+                 if (it->second.id)
+                     g.DeleteTextures(1, &it->second.id);
++                validIndexStale = true;
++                disown(it->second);
+                 it = textures.erase(it);
+             }
+             else
+@@ -2051,7 +2099,38 @@
+     // touch ranges a texture only shares partly (or rewrite the same bytes), and a re-decode of e.g. 512x448 costs far more
+     // than hashing its 4 KB..64 KB source span. When the span is byte-identical to what the live image was decoded from, the
+     // image is still exactly right and is revalidated instead of decoded again. GOW_GS_TEXREUSE=0 turns this off.
+-    bool textureSourceUnchanged(Texture &tex)
++    // Ghost Rider: the hash covers the blocks the image is made of, in picture order, not the whole pages around them. Small
++    // textures share a page, so each upload next to one made its image look new, and it was decoded and uploaded again.
++    bool hashImageBlocks(const GSDrawState &s, uint64_t &hash) const
++    {
++        const GSTex0Reg &t = s.context.tex0;
++        const GSSwizzle::Format &f = GSSwizzle::GetFormat(t.psm);
++        if (!f.table)
++            return false;
++        uint32_t bw = 8u, bh = 8u;
++        switch (t.psm)
++        {
++        case GS_PSM_T4: bw = 32u, bh = 16u; break;
++        case GS_PSM_T8: bw = 16u, bh = 16u; break;
++        case GS_PSM_CT16: case GS_PSM_CT16S: case GS_PSM_Z16: case GS_PSM_Z16S: bw = 16u; break;
++        default: break;
++        }
++        hash = 0u;
++        for (uint32_t y = 0; y < std::max<uint32_t>(1u, s.textureHeight); y += bh)
++        {
++            const GSSwizzle::AxisPart row = GSSwizzle::RowPart(f, t.tbp0, t.tbw, y);
++            for (uint32_t x = 0; x < std::max<uint32_t>(1u, s.textureWidth); x += bw)
++            {
++                const uint64_t at = GSSwizzle::Combine(f, row, GSSwizzle::ColumnPart(f, x)).byte & ~255u;
++                if (at + 256u > vramSize)
++                    return false;
++                hash = XXH64(vram + at, 256u, hash);
++            }
++        }
++        return true;
++    }
++
++    bool textureSourceUnchanged(Texture &tex, const GSDrawState &s)
+     {
+         static const bool enabled = !(std::getenv("GOW_GS_TEXREUSE") && std::getenv("GOW_GS_TEXREUSE")[0] == '0');
+         if (!enabled || !vram || tex.blockHi <= tex.blockLo)
+@@ -2060,10 +2139,12 @@
+         const uint64_t hi = std::min<uint64_t>(static_cast<uint64_t>(tex.blockHi) * 256u, vramSize);
+         if (lo >= hi)
+             return false;
+-        const uint64_t hash = XXH64(vram + lo, static_cast<size_t>(hi - lo), 0);
++        uint64_t hash = 0u;
++        if (!hashImageBlocks(s, hash))
++            hash = XXH64(vram + lo, static_cast<size_t>(hi - lo), 0);
+         if (tex.srcHashed && hash == tex.srcHash)
+         {
+-            tex.valid = true;
++            markValid(tex);
+             ++stats.texReuse;
+             return true;
+         }
+@@ -2084,10 +2165,18 @@
+     uint64_t parkedBytes = 0, parkHits = 0, parkRecycles = 0;
+     static uint64_t parkKey(uint64_t hash, uint64_t format) { return (hash ^ format) * 1099511628211ull ^ (format >> 17); }
+ 
++    std::unordered_map<uint64_t, Texture *> owners; // the texture that holds the image of each content
++    void disown(const Texture &tex)
++    {
++        const auto own = owners.find(tex.imageKey);
++        if (own != owners.end() && own->second == &tex)
++            owners.erase(own);
++    }
++
+     // After textureSourceUnchanged said no. True: `tex` now holds the image of the bytes at its address.
+     bool swapImage(Texture &tex, uint64_t format, uint64_t kind)
+     {
+-        static const uint64_t limit = (std::getenv("GOW_GS_TEXPARK") ? std::strtoull(std::getenv("GOW_GS_TEXPARK"), nullptr, 10) : 32ull) << 20;
++        static const uint64_t limit = (std::getenv("GOW_GS_TEXPARK") ? std::strtoull(std::getenv("GOW_GS_TEXPARK"), nullptr, 10) : 64ull) << 20;
+         if (limit == 0u || !tex.srcHashed)
+             return false;
+         if (tex.id && tex.imageHashed)
+@@ -2099,6 +2188,7 @@
+                 parkedBytes -= p.bytes;
+             }
+             p = {tex.id, kind, tex.allocatedBytes, useCounter};
++            disown(tex);
+             parkedBytes += p.bytes;
+             textureBytes -= tex.allocatedBytes;
+             tex.id = 0;
+@@ -2106,7 +2196,34 @@
+         }
+         tex.imageHash = tex.srcHash;
+         tex.imageHashed = true;
+-        auto it = parked.find(parkKey(tex.srcHash, format));
++        const uint64_t wanted = parkKey(tex.srcHash, format);
++        // Ghost Rider: the same image is often still with the address it was at last time, which an upload has since made
++        // stale. It moves here: looked for only among the parked ones, it was decoded again.
++        if (const auto own = owners.find(wanted); own != owners.end() && own->second != &tex)
++        {
++            Texture &from = *own->second;
++            if (!from.valid && from.id && from.imageKind == kind)
++            {
++                if (tex.id)
++                {
++                    gl().DeleteTextures(1, &tex.id);
++                    textureBytes -= tex.allocatedBytes;
++                }
++                tex.id = from.id;
++                tex.allocatedBytes = from.allocatedBytes;
++                from.id = 0;
++                from.allocatedBytes = 0;
++                from.imageHashed = from.srcHashed = false;
++                own->second = &tex;
++                tex.imageKey = wanted;
++                tex.imageKind = kind;
++                return imageTaken(tex, kind);
++            }
++        }
++        owners[wanted] = &tex; // taken from the park below, or decoded by the caller
++        tex.imageKey = wanted;
++        tex.imageKind = kind;
++        auto it = parked.find(wanted);
+         const bool hit = it != parked.end() && it->second.kind == kind;
+         if (!hit)
+         {
+@@ -2145,10 +2262,15 @@
+             ++parkRecycles;
+             return false;
+         }
++        return imageTaken(tex, kind);
++    }
++
++    bool imageTaken(Texture &tex, uint64_t kind)
++    {
+         ++parkHits;
+         tex.width = std::max<uint32_t>(1u, static_cast<uint32_t>(kind >> 32)); // a new address never decoded anything
+         tex.height = std::max<uint32_t>(1u, static_cast<uint32_t>(kind >> 8) & 0xFFFFFFu);
+-        tex.valid = true;
++        markValid(tex);
+         tex.pcsx2Hashed = false;
+         tex.dirtyBlocks = 0;
+         tex.dirtyLo = ~0u;
+@@ -2156,18 +2278,59 @@
+         return true;
+     }
+ 
++    // Ghost Rider: the valid textures over each page of GS memory. Going through all of them at every upload took 12% of
++    // the render thread. An entry is stale once its texture's stamp has moved on; erasing textures builds the lists again.
++    static constexpr uint32_t kIndexPages = 513u; // the last: past the end of GS memory
++    std::vector<std::pair<Texture *, uint32_t>> validByPage[kIndexPages];
++    bool validIndexStale = false;
++    void indexTexture(Texture &t)
++    {
++        ++t.indexStamp;
++        const uint32_t last = std::min((std::max(t.blockHi, t.blockLo + 1u) - 1u) / 32u, kIndexPages - 1u);
++        for (uint32_t p = std::min(t.blockLo / 32u, kIndexPages - 1u); p <= last; ++p)
++            validByPage[p].emplace_back(&t, t.indexStamp);
++    }
++    void markValid(Texture &t)
++    {
++        t.valid = true;
++        if (!validIndexStale)
++            indexTexture(t);
++    }
+     void invalidateBlocks(uint32_t lo, uint32_t hi)
+     {
+-        for (auto &kv : textures)
++        if (validIndexStale)
++        {
++            validIndexStale = false;
++            for (auto &list : validByPage)
++                list.clear();
++            for (auto &kv : textures)
++                if (kv.second.valid)
++                    indexTexture(kv.second);
++        }
++        if (hi <= lo)
++            return;
++        const uint32_t last = std::min((hi - 1u) / 32u, kIndexPages - 1u);
++        for (uint32_t p = std::min(lo / 32u, kIndexPages - 1u); p <= last; ++p)
+         {
+-            Texture &t = kv.second;
+-            if (t.valid && t.blockLo < hi && lo < t.blockHi)
++            auto &list = validByPage[p];
++            for (size_t i = 0; i < list.size();)
+             {
+-                t.valid = false;
+-                const uint32_t a = std::max(lo, t.blockLo), b = std::min(hi, t.blockHi);
+-                t.dirtyBlocks += b - a;
+-                t.dirtyLo = std::min(t.dirtyLo, a - t.blockLo);
+-                t.dirtyHi = std::max(t.dirtyHi, b - t.blockLo);
++                Texture &t = *list[i].first;
++                if (t.valid && t.indexStamp == list[i].second)
++                {
++                    if (t.blockLo >= hi || lo >= t.blockHi)
++                    {
++                        ++i;
++                        continue;
++                    }
++                    t.valid = false;
++                    const uint32_t a = std::max(lo, t.blockLo), b = std::min(hi, t.blockHi);
++                    t.dirtyBlocks += b - a;
++                    t.dirtyLo = std::min(t.dirtyLo, a - t.blockLo);
++                    t.dirtyHi = std::max(t.dirtyHi, b - t.blockLo);
++                }
++                list[i] = list.back();
++                list.pop_back();
+             }
+         }
+     }
+@@ -2314,9 +2477,11 @@
+         locClTables = loc("uTables"); locClRtColor = loc("uRtColor"); locClCoords = loc("uCoords"); locClTexFmt = loc("uTexFmt");
+         locClTexFmt2 = loc("uTexFmt2"); locClRtFmt = loc("uRtFmt"); locClRtFmt2 = loc("uRtFmt2"); locClTex0 = loc("uTex0"); locClRtPx = loc("uRtPx");
+         g.GenTextures(1, &clutTex);
++        singleLevel(g, clutTex);
+         g.BindTexture(kTexture2D, clutTex);
+         g.TexImage2D(kTexture2D, 0, static_cast<GLint>(kRgba8), 256, 1, 0, kRgba, kUnsignedByte, nullptr);
+         g.GenTextures(1, &clutCoordTex);
++        singleLevel(g, clutCoordTex);
+         g.BindTexture(kTexture2D, clutCoordTex);
+         g.TexImage2D(kTexture2D, 0, 0x823A /*RG16UI*/, 256, 1, 0, 0x8228 /*RG_INTEGER*/, 0x1403 /*UNSIGNED_SHORT*/, nullptr);
+         g.TexParameteri(kTexture2D, kTextureMinFilter, kNearest);
+@@ -2424,12 +2589,24 @@
+         std::string line;
+         for (size_t i = 0; i < sets.size() && i < 24u; ++i)
+             line += " " + sets[i].first + "=" + std::to_string(sets[i].second.first) + "/" + std::to_string(sets[i].second.second);
+-        std::fprintf(stderr, "[gs-breaks] clut_flush=%llu transfer_flush=%llu texflush=%llu presents=%d set=batches/vertices:%s\n",
+-                     (unsigned long long)flushClut, (unsigned long long)flushTransfer, (unsigned long long)flushTexture, presentCount, line.c_str());
++        std::fprintf(stderr, "[gs-breaks] clut_flush=%llu transfer_flush=%llu texflush=%llu presents=%d glow_pairs=%llu set=batches/vertices:%s\n",
++                     (unsigned long long)flushClut, (unsigned long long)flushTransfer, (unsigned long long)flushTexture, presentCount,
++                     (unsigned long long)glowPairs, line.c_str());
+         breakSets.clear();
++        glowPairs = 0;
+         flushClut = flushTransfer = flushTexture = 0;
+     }
+     uint64_t flushClut = 0, flushTransfer = 0, flushTexture = 0; // batches ended by those commands
++    const bool lazyFlush = [] { const char *v = std::getenv("GOW_GS_LAZY_FLUSH"); return !(v && v[0] == '0'); }();
++    // The pending batch may draw over this block (its frame or its depth buffer, down to the last line of the scissor:
++    // Ghost Rider keeps the palettes of its last levels right after the Z buffer's 448 lines).
++    bool pendingWrites(uint32_t block) const
++    {
++        const GSContext &c = pendingState.context;
++        const uint32_t frame = c.frame.fbp * 32u, depth = c.zbuf.zbp * 32u, rows = c.scissor.y1 + 1u;
++        return (block >= frame && block < frame + spanBlocks(c.frame.psm, c.frame.fbw, rows)) ||
++               (block >= depth && block < depth + spanBlocks(c.zbuf.psm, c.frame.fbw, rows));
++    }
+ 
+     static bool sameState(const GSDrawState &a, const GSDrawState &b)
+     {
+@@ -3063,24 +3240,152 @@
+                 stats.skippedPsm += h.indices / 3u;
+                 return;
+             }
+-        if (havePending && (meshNi == 0u || meshNv + h.vertices > kMeshVertexCap || meshNi + h.indices > kMeshIndexCap || !sameState(pendingState, s)))
++        stats.draws += h.indices / 3u;
++        if (havePending && meshNi == 0u)
+             flushPending();
++        while (havePending)
++        {
++            if (pairOn && tailOpen &&
++                (glow.ni != 0u ? sameState(glow.state, s) && samePalette(s, glow.hash) : startsPair(pendingState, s)) &&
++                sameShape(h, vertices, indices))
++            {
++                if (glow.ni == 0u)
++                {
++                    if (tailNi != 0u)
++                        drawMeshes(); // the meshes before the last one have no glow
++                    glow.state = s;
++                    glow.clut = store.Clut();
++                    glow.hash = clutHash;
++                }
++                appendTo(glow.vertices.get(), glow.indices.get(), glow.nv, glow.ni, h, vertices, indices);
++                tailOpen = false;
++                ++glowPairs;
++                return;
++            }
++            if (glow.ni != 0u && tailOpen)
++            {
++                drawMeshes(); // the pairs; the last mesh waits alone
++                continue;
++            }
++            if (meshNv + h.vertices > kMeshVertexCap || meshNi + h.indices > kMeshIndexCap || !sameState(pendingState, s) || !samePalette(s, meshClutHash))
++                flushPending();
++            break;
++        }
+         if (!havePending)
+         {
+             pendingState = s;
+             havePending = true;
++            meshClut = store.Clut();
++            meshClutHash = clutHash;
++        }
++        tailNv = meshNv;
++        tailNi = meshNi;
++        tailOpen = true;
++        appendTo(meshVertices.get(), meshIndices.get(), meshNv, meshNi, h, vertices, indices);
++        meshMaxX = std::max(meshMaxX, h.maxX);
++        meshMaxY = std::max(meshMaxY, h.maxY);
++    }
++
++    // Ghost Rider: RenderWare sends each piece of about 60 vertices of a shiny mesh twice in a row, an opaque base and a
++    // glow added over it, each with its own texture and palette: over a thousand batches per frame, three GL draws per
++    // piece. Here the bases of one mesh wait together and so do the glows, and the two go out as one draw each. The
++    // picture is the same: both passes test and write Z, so where pieces overlap only the nearest one's glow still
++    // passes once all the bases are in (equal Z). A base whose alpha test keeps Z out (AFAIL = FB_ONLY) loses that test:
++    // the glow over the same triangles writes that Z anyway.
++    bool samePalette(const GSDrawState &s, uint64_t hash) const
++    {
++        return hash == clutHash || !s.prim.tme || !isIndexed(s.context.tex0.psm);
++    }
++    bool startsPair(const GSDrawState &a, const GSDrawState &b) const
++    {
++        const GSContext &x = a.context, &y = b.context;
++        const uint32_t al = static_cast<uint32_t>(x.alpha);
++        const bool opaque = !a.prim.abe || ((al & 3u) == ((al >> 2) & 3u) && ((al >> 6) & 3u) == 0u);
++        constexpr uint32_t kZGreaterEqual = 5u; // ZTE = 1, ZTST = GEQUAL
++        const auto plain = [](const GSContext &c)
++        { return ((c.test >> 16) & 7u) == kZGreaterEqual && ((c.test >> 14) & 1u) == 0u && !c.zbuf.zmask && c.frame.fbmsk == 0u; };
++        const auto passes = [](const GSContext &c) { return (c.test & 1u) == 0u || ((c.test >> 1) & 7u) == 1u; };
++        return opaque && plain(x) && plain(y) && passes(y) && (passes(x) || ((x.test >> 12) & 3u) == 1u) &&
++               x.frame.fbp == y.frame.fbp && x.frame.fbw == y.frame.fbw && x.frame.psm == y.frame.psm &&
++               x.zbuf.zbp == y.zbuf.zbp && x.zbuf.psm == y.zbuf.psm && x.zbuf.zbp != x.frame.fbp && !zInverted(x.zbuf.zbp) &&
++               x.scissor.x0 == y.scissor.x0 && x.scissor.x1 == y.scissor.x1 && x.scissor.y0 == y.scissor.y0 && x.scissor.y1 == y.scissor.y1 &&
++               (a.colclamp & b.colclamp & 1u) != 0u &&
++               !(a.prim.tme && pendingWrites(x.tex0.tbp0)) && !(b.prim.tme && pendingWrites(y.tex0.tbp0));
++    }
++    // The mesh has the triangles of the last pending one, at the same places.
++    bool sameShape(const GSMeshHeader &h, const uint8_t *vertices, const uint8_t *indices) const
++    {
++        if (h.vertices != meshNv - tailNv || h.indices != meshNi - tailNi)
++            return false;
++        const uint16_t *at = meshIndices.get() + tailNi;
++        for (uint32_t i = 0; i < h.indices; ++i)
++        {
++            uint16_t index;
++            std::memcpy(&index, indices + i * sizeof index, sizeof index);
++            if (static_cast<uint32_t>(index) + tailNv != at[i])
++                return false;
+         }
+-        std::memcpy(meshVertices.get() + meshNv, vertices, static_cast<size_t>(h.vertices) * sizeof(GSMeshVertex));
+-        uint16_t *out = meshIndices.get() + meshNi;
++        for (uint32_t i = 0; i < h.vertices; ++i)
++            if (std::memcmp(vertices + static_cast<size_t>(i) * sizeof(GSMeshVertex), meshVertices.get() + tailNv + i, 3u * sizeof(float)) != 0)
++                return false;
++        return true;
++    }
++    static void appendTo(GSMeshVertex *toVertices, uint16_t *toIndices, uint32_t &nv, uint32_t &ni, const GSMeshHeader &h,
++                         const uint8_t *vertices, const uint8_t *indices)
++    {
++        std::memcpy(toVertices + nv, vertices, static_cast<size_t>(h.vertices) * sizeof(GSMeshVertex));
++        uint16_t *out = toIndices + ni;
+         std::memcpy(out, indices, static_cast<size_t>(h.indices) * sizeof(uint16_t));
+-        if (const uint16_t base = static_cast<uint16_t>(meshNv))
++        if (const uint16_t base = static_cast<uint16_t>(nv))
+             for (uint32_t i = 0; i < h.indices; ++i)
+                 out[i] = static_cast<uint16_t>(out[i] + base);
+-        meshNv += h.vertices;
+-        meshNi += h.indices;
+-        meshMaxX = std::max(meshMaxX, h.maxX);
+-        meshMaxY = std::max(meshMaxY, h.maxY);
+-        stats.draws += h.indices / 3u;
++        nv += h.vertices;
++        ni += h.indices;
++    }
++    // Draws with the palette the meshes came with, and puts the loaded one back.
++    void drawMeshBatch(const GSDrawState &s, const std::array<uint16_t, 512> &clut, uint64_t hash)
++    {
++        if (samePalette(s, hash))
++            return drawOne(s, pending, true);
++        const auto loaded = store.Clut();
++        const uint64_t loadedHash = clutHash;
++        store.Clut() = clut;
++        clutHash = hash;
++        drawOne(s, pending, true);
++        store.Clut() = loaded;
++        clutHash = loadedHash;
++    }
++    // Draws the pending meshes and their glow. The last mesh is left pending, alone, when it has no glow and the others
++    // do, or when others wait before it.
++    void drawMeshes()
++    {
++        const uint32_t allNv = meshNv, allNi = meshNi;
++        const bool keep = tailOpen && tailNi != 0u;
++        if (keep)
++            meshNv = tailNv, meshNi = tailNi;
++        if (glow.ni != 0u)
++        {
++            GSDrawState base = pendingState;
++            base.context.test &= ~1ull;
++            drawMeshBatch(base, meshClut, meshClutHash);
++            std::swap(meshVertices, glow.vertices);
++            std::swap(meshIndices, glow.indices);
++            drawMeshBatch(glow.state, glow.clut, glow.hash);
++            std::swap(meshVertices, glow.vertices);
++            std::swap(meshIndices, glow.indices);
++            glow.nv = glow.ni = 0u;
++        }
++        else
++            drawMeshBatch(pendingState, meshClut, meshClutHash);
++        meshNv = meshNi = 0u;
++        if (keep)
++        {
++            meshNv = allNv - tailNv, meshNi = allNi - tailNi;
++            std::memmove(meshVertices.get(), meshVertices.get() + tailNv, static_cast<size_t>(meshNv) * sizeof(GSMeshVertex));
++            for (uint32_t i = 0; i < meshNi; ++i)
++                meshIndices[i] = static_cast<uint16_t>(meshIndices[tailNi + i] - tailNv);
++        }
++        tailNv = tailNi = 0u;
+     }
+ 
+     // The pending meshes in one ring chunk: vertices, then indices.
+@@ -3119,8 +3424,15 @@
+         {
+             havePending = false;
+             if (ensure())
+-                drawOne(pendingState, pending, true);
+-            meshNv = meshNi = 0u;
++            {
++                if (glow.ni == 0u)
++                    tailOpen = false; // nothing to tell the last mesh apart for: all in one draw
++                drawMeshes();
++                if (meshNi != 0u) // the last mesh, without a glow
++                    drawMeshes();
++            }
++            meshNv = meshNi = glow.nv = glow.ni = tailNv = tailNi = 0u;
++            tailOpen = false;
+             meshMaxX = meshMaxY = 0.0f;
+             return;
+         }
+@@ -3412,6 +3724,14 @@
+                 }
+             }
+         } oneCost{cost, costOn, costStart};
++#ifdef __SWITCH__
++        // Ghost Rider: the GL lock (switch/ghostrider/src/gl_lock.cpp) taken once for the batch; its calls only nest.
++        struct HeldGl
++        {
++            HeldGl() { gow_gl_lock(); }
++            ~HeldGl() { gow_gl_unlock(); }
++        } heldGl;
++#endif
+         const Api &g = gl();
+         if (costOn)
+             noteBreak(s, mesh ? meshNi : verts.size());
+@@ -4225,6 +4545,30 @@
+ void GSHwBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ {
+     Impl &d = *m_impl;
++    if (d.lazyFlush && d.havePending && d.initialized && !d.pendingWrites(tex0.cbp) && !d.findReinterpretSource(tex0.cbp, tex0.cpsm))
++    {
++        if (d.meshNi != 0u) // pending meshes keep the palette they came with
++        {
++            d.store.LoadClut(tex0, texclut);
++            d.clutHash = d.store.ClutHash();
++            return;
++        }
++        // Ghost Rider: RenderWare loads the palette again before each small mesh. A batch ends only if it uses a palette
++        // and the new one is different.
++        const auto before = d.store.Clut();
++        d.store.LoadClut(tex0, texclut);
++        const uint64_t hash = d.store.ClutHash();
++        if (hash != d.clutHash && d.pendingState.prim.tme && d.isIndexed(d.pendingState.context.tex0.psm))
++        {
++            const auto after = d.store.Clut();
++            d.store.Clut() = before;
++            ++d.flushClut;
++            d.flushPending();
++            d.store.Clut() = after;
++        }
++        d.clutHash = hash;
++        return;
++    }
+     d.flushClut += d.havePending;
+     d.flushPending();
+     if (d.initialized)
+@@ -4296,6 +4640,10 @@
+ 
+ void GSHwBackend::TextureFlush()
+ {
++    Impl &d = *m_impl;
++    // Ghost Rider: the batch goes on, unless it reads the picture that it draws
++    if (d.lazyFlush && d.havePending && !(d.pendingState.prim.tme && d.pendingWrites(d.pendingState.context.tex0.tbp0)))
++        return;
+     m_impl->flushTexture += m_impl->havePending;
+     m_impl->flushPending(); // textures are re-read from the store when an upload overlaps them, not on TEXFLUSH
+ }
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_texture_store.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_texture_store.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_texture_store.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_texture_store.cpp
+@@ -3,6 +3,8 @@
+ #include "../gs_gpu_helpers.h"
+ #include "runtime/gs/ps2_gs_memory.h"
+ 
++#define XXH_INLINE_ALL
++#include "xxhash.h"
+ #include <algorithm>
+ #include <cstring>
+ #include <mutex>
+@@ -72,6 +74,7 @@
+ void GSTextureStore::Reset()
+ {
+     m_clut.fill(0u);
++    m_clutHashKnown = false;
+     m_clutCbp.fill(0u);
+     m_transfer = {};
+     m_transfer.direction = 3u;
+@@ -101,6 +104,28 @@
+     const bool thirtyTwoBit = tex0.cpsm == GS_PSM_CT32 || tex0.cpsm == GS_PSM_CT24;
+     if (!sixteenBit && !thirtyTwoBit)
+         return;
++    m_clutHashKnown = false;
++    // Ghost Rider: the same few palettes are loaded again for each piece of a mesh. The bytes are compared, not the
++    // address: 1 KB compares in far less time than its 256 entries take to pick out and hash.
++    LoadedClut *keepAs = nullptr;
++    if (!source && !fourBit && thirtyTwoBit && tex0.csm == 0u && (tex0.csa & 0x0Fu) == 0u && tex0.cbp + 4u <= 0x4000u)
++    {
++        if (m_loadedCluts.empty())
++            m_loadedCluts.resize(64u);
++        const uint8_t *const at = m_vram + static_cast<size_t>(tex0.cbp) * 256u;
++        LoadedClut &was = m_loadedCluts[(tex0.cbp ^ (tex0.cbp >> 6)) & 63u];
++        if (was.used && was.cpsm == tex0.cpsm && std::memcmp(was.source.data(), at, was.source.size()) == 0)
++        {
++            m_clut = was.clut;
++            m_clutHash = was.hash;
++            m_clutHashKnown = true;
++            return;
++        }
++        was.used = false;
++        was.cpsm = static_cast<uint8_t>(tex0.cpsm);
++        std::memcpy(was.source.data(), at, was.source.size());
++        keepAs = &was;
++    }
+     const uint32_t entryCount = fourBit ? 16u : 256u;
+     const uint32_t destinationBase = (static_cast<uint32_t>(tex0.csa) & (sixteenBit ? 0x1Fu : 0x0Fu)) << 4u;
+     // CSM1 with a 32-bit 256-colour CLUT: entries below CSA*16 keep their previous values.
+@@ -109,9 +134,10 @@
+     // CSM1: 16x16 (8x2 for 16 colours) block with bits 3 and 4 of the index swapped, in a 64 px wide buffer;
+     // CSM2: one line at (COU*16, COV) of a CBW-wide buffer
+     const uint32_t sourceWidth = tex0.csm == 0u ? 1u : (texclut.cbw != 0u ? static_cast<uint32_t>(texclut.cbw) : 1u);
+-    std::array<uint16_t, 512> xy{};
++    std::array<uint16_t, 512> xy;
+     const uint32_t count = entryCount - first;
+-    for (uint32_t i = 0; i < count; ++i)
++    const bool usual = !source && tex0.csm == 0u && thirtyTwoBit && tex0.cbp + 4u <= 0x4000u; // read below without xy
++    for (uint32_t i = 0; i < count && !usual; ++i)
+     {
+         const uint32_t entry = first + i;
+         if (tex0.csm == 0u)
+@@ -126,10 +152,54 @@
+             xy[i * 2u + 1u] = static_cast<uint16_t>(texclut.cov);
+         }
+     }
+-    std::array<uint32_t, 256> words{};
+-    if (!source || !source(tex0, sourceWidth, xy.data(), count, words.data()))
++    std::array<uint32_t, 256> words; // filled below, up to count
++    // Ghost Rider: the usual palette (CSM1, 32 bits) is 16x16 pixels of four blocks in a row; where each entry lies in
++    // them never changes, and the game loads palettes thousands of times per second.
++    static const std::array<uint16_t, 256> csm1Words = []
++    {
++        std::array<uint16_t, 256> at{};
++        std::vector<uint32_t> marks(1024u * 1024u);
++        for (uint32_t i = 0; i < 1024u; ++i)
++            marks[i] = i;
++        for (uint32_t i = 0; i < 256u; ++i)
++        {
++            const uint32_t s = swizzleClutIndexCSM1(i);
++            at[i] = static_cast<uint16_t>(readPixel(reinterpret_cast<uint8_t *>(marks.data()), GS_PSM_CT32, 0u, 1u, s & 0x0Fu, s >> 4u));
++        }
++        return at;
++    }();
++    if (source && source(tex0, sourceWidth, xy.data(), count, words.data()))
++    {
++    }
++    else if (usual)
++    {
++        const uint8_t *const base = m_vram + static_cast<size_t>(tex0.cbp) * 256u;
++        const uint32_t keep = tex0.cpsm == GS_PSM_CT24 ? 0x00FFFFFFu : 0xFFFFFFFFu;
++        for (uint32_t i = 0; i < count; ++i)
++        {
++            std::memcpy(&words[i], base + csm1Words[first + i] * 4u, 4u);
++            words[i] &= keep;
++        }
++    }
++    else
+         for (uint32_t i = 0; i < count; ++i)
+             words[i] = readPixel(m_vram, tex0.cpsm, tex0.cbp, sourceWidth, xy[i * 2u], xy[i * 2u + 1u]);
++    if (usual && !fourBit && first == 0u) // all 256 entries in order: two straight loops the compiler vectorises
++    {
++        for (uint32_t i = 0; i < 256u; ++i)
++            m_clut[i] = static_cast<uint16_t>(words[i]);
++        for (uint32_t i = 0; i < 256u; ++i)
++            m_clut[i + 256u] = static_cast<uint16_t>(words[i] >> 16u);
++        if (keepAs)
++        {
++            m_clutHash = ClutHash();
++            m_clutHashKnown = true;
++            keepAs->clut = m_clut;
++            keepAs->hash = m_clutHash;
++            keepAs->used = true;
++        }
++        return;
++    }
+     for (uint32_t i = 0; i < count; ++i)
+     {
+         const uint32_t entry = first + i, raw = words[i];
+@@ -146,10 +216,7 @@
+ 
+ uint64_t GSTextureStore::ClutHash() const
+ {
+-    uint64_t hash = 1469598103934665603ull;
+-    for (uint16_t v : m_clut)
+-        hash = (hash ^ v) * 1099511628211ull;
+-    return hash;
++    return m_clutHashKnown ? m_clutHash : XXH64(&m_clut[0], sizeof(m_clut), 0);
+ }
+ 
+ uint32_t GSTextureStore::ClutColor(const GSDrawState &state, uint32_t index) const
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_texture_store.h b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_texture_store.h
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_texture_store.h
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_texture_store.h
+@@ -28,6 +28,7 @@
+     // TEX0 with an indexed PSM: load the CLUT when TEX0.CLD says so, from `source` or else from the uploaded bytes.
+     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut, const ClutSource &source = {});
+     uint64_t ClutHash() const;
++    std::array<uint16_t, 512> &Clut() { m_clutHashKnown = false; return m_clut; } // the loaded palette, to set it aside and put it back
+     // 256-entry RGBA palette for the indexed texture described by `state` (CSA/CSM/CPSM + TEXA applied).
+     void BuildPalette(const GSDrawState &state, uint32_t out[256]) const;
+     // Point-sampled RGBA texels of the texture selected by `state` (generic path for formats without a direct layout).
+@@ -53,6 +54,18 @@
+     uint32_t m_vramSize = 0u;
+     std::array<uint16_t, 512> m_clut{}; // CT32: low halves [0,256), high halves [256,512); CT16: 512 entries
+     std::array<uint32_t, 2> m_clutCbp{};
++    // Whole 32-bit palettes loaded lately, by the bytes they came from
++    struct LoadedClut
++    {
++        bool used = false;
++        uint8_t cpsm = 0;
++        std::array<uint8_t, 1024> source;
++        std::array<uint16_t, 512> clut;
++        uint64_t hash = 0;
++    };
++    std::vector<LoadedClut> m_loadedCluts;
++    uint64_t m_clutHash = 0;
++    bool m_clutHashKnown = false;
+     GSTransferCommand m_transfer{};
+     GSTransferSnapshot m_state{};
+     GSUpload24State m_upload24{};

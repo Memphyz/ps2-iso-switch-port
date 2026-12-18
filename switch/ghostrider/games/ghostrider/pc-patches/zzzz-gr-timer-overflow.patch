@@ -1,0 +1,28 @@
+Ghost Rider: the EE timer overflow interrupt is no longer lost when the game reads the count often (its millisecond
+clock is T0 with an overflow handler: it stopped after 13 s and every timed screen waited for ever).
+
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp b/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -458,6 +458,9 @@
+     {
+         const uint64_t cycles = m_eeTimerPendingCycles;
+         m_eeTimerPendingCycles = 0;
++        // Ghost Rider: these cycles are spent, so the next event is that much nearer. Without this, a game that reads
++        // the count often let the overflow fall inside a flush: the interrupt was lost and its clock stopped.
++        m_eeTimerBudget -= std::min(m_eeTimerBudget, cycles);
+         (void)stepEeTimers(cycles);
+     }
+ }
+@@ -499,7 +502,10 @@
+     {
+     case kEeTimerCountOffset:
+     {
+-        const uint32_t count = eeTimerCount(timer);
++        // Ghost Rider: the overflow interrupt runs at the next checkpoint, not at once as on the console. Until its
++        // handler answers (OVFF cleared) the count holds at the end, so a "high word | count" clock never goes back.
++        const bool overflowWaits = (timer.mode & kEeTimerModeOvfe) != 0u && (timer.mode & kEeTimerModeOvff) != 0u;
++        const uint32_t count = overflowWaits ? 0xFFFFu : eeTimerCount(timer);
+         // GOW-Port: PS2X_TIMER_DIAG=1 prints the first count reads of each timer with its mode (clock source).
+         static const bool diag = std::getenv("PS2X_TIMER_DIAG") != nullptr;
+         static unsigned reads[4] = {};

@@ -1,0 +1,314 @@
+Ghost Rider: SPU2 memory interrupt (IRQA) in the native sound engine and LIBSD #27/#29. RenderWare Audio (RWA.IRX)
+streams music and speech from a ring in sample RAM and refills half of it on this interrupt.
+The SPU2 capture rings (0x0000-0x27FF) raise it too: RWA takes its 5.3 ms clock from 0x800 and 0xA00. RTFSSIOP.IRX polls
+its request queue without sleeping; the poll is native and sleeps 0.1 ms when the queue is empty.
+
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.h b/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.h
+--- a/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.h
++++ b/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.h
+@@ -2,6 +2,7 @@
+ 
+ #include "iop_cpu.h"
+ 
++#include <cstdio>
+ #include <cstddef>
+ #include <cstdint>
+ #include <functional>
+@@ -72,6 +73,25 @@
+         using OutsideThreadWait = std::function<bool(const std::function<bool()> &)>;
+         void setOutsideThreadWait(OutsideThreadWait wait) { m_outsideThreadWait = std::move(wait); }
+ 
++        // Ghost Rider: GR_IOP_DUMP. One line per thread and semaphore.
++        template <typename Print>
++        void describe(Print print) const
++        {
++            char text[160];
++            for (const auto &[id, t] : m_threads)
++            {
++                std::snprintf(text, sizeof(text), "thread %d state=%d prio=%u entry=%x pc=%x ra=%x sp=%x wait=%d wakeups=%d",
++                              id, static_cast<int>(t.state), t.priority, t.entry, t.cpu.pc, t.cpu.gpr[31], t.cpu.gpr[29],
++                              t.waitId, t.wakeupCount);
++                print(text);
++            }
++            for (const auto &[id, s] : m_semaphores)
++            {
++                std::snprintf(text, sizeof(text), "sema %d count=%d max=%d", id, s.current, s.maximum);
++                print(text);
++            }
++        }
++
+         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
+         // GOW-Port: hay algun hilo listo para ejecutar (lo usa IopRpcBridge tras cada RPC).
+         [[nodiscard]] bool hasReadyThread() const noexcept
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.cpp b/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.cpp
+--- a/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.cpp
++++ b/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.cpp
+@@ -308,6 +308,7 @@
+     {
+         flushPending(FlushReason::Ram);
+         uint32_t halfword = byteAddress >> 1u;
++        touchRam(halfword & (RamHalfwords - 1u), static_cast<uint32_t>(bytes / 2u));
+         for (size_t i = 0; i + 1u < bytes; i += 2u)
+             m_ram[halfword++ & (RamHalfwords - 1u)] = static_cast<uint16_t>(source[i] | (source[i + 1u] << 8u));
+     }
+@@ -453,6 +454,7 @@
+ 
+         const uint32_t block = v.nax & (RamHalfwords - 1u);
+         const uint16_t header = m_ram[block];
++        touchRam(block, 8u);
+         uint32_t shift = header & 0xFu;
+         if (shift > 12u)
+             shift = 9u;
+@@ -662,6 +664,7 @@
+     void SoundEngine::mixBatch(int16_t *out, size_t frames)
+     {
+         m_mix.assign(frames * 4u, 0);
++        stepCapture(static_cast<uint32_t>(frames));
+         for (uint32_t core = 0; core < 2u; ++core)
+         {
+             Core &c = m_cores[core];
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.h b/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.h
+--- a/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.h
++++ b/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.h
+@@ -61,6 +61,25 @@
+         [[nodiscard]] uint32_t streamPosition(uint32_t core) const;
+         [[nodiscard]] bool takeStreamHalf(uint32_t core) noexcept; // a half was consumed since the last call
+ 
++        // SPU2 memory interrupt: cores whose IRQA was reached (bit per core) since the last call. The enable bit of the
++        // core is cleared when it fires, as LIBSD's interrupt handler does; the driver sets it again.
++        [[nodiscard]] uint32_t takeIrq() noexcept
++        {
++            if (m_irqPending == 0u)
++                return 0u;
++            // Ghost Rider: the enable bit falls here, when the handler is about to run, not when IRQA was reached: the
++            // driver saves the bit to suspend its clock, and saving it in between read "off" and stopped it for ever.
++            uint32_t mask = 0u;
++            for (uint32_t core = 0; core < 2u; ++core)
++                if ((m_irqPending & (1u << core)) != 0u && (m_cores[core].attr & 0x0040u) != 0u)
++                {
++                    m_cores[core].attr &= static_cast<uint16_t>(~0x0040u);
++                    mask |= 1u << core;
++                }
++            m_irqPending = 0u;
++            return mask;
++        }
++
+         // time: one stereo sample every CyclesPerSample IOP cycles. gow-native-pc: advanceTo only records the time and
+         // mixes once kMinBatchFrames are due; every API call above first mixes what is due (flushPending), so the state the
+         // driver sees and changes is the same as when every frame was mixed at once.
+@@ -105,6 +124,23 @@
+             uint32_t esa = 0, eea = 0, irqa = 0, tsa = 0; // halfwords
+         };
+ 
++        void touchRam(uint32_t halfword, uint32_t count) noexcept // a voice or a transfer reached these halfwords
++        {
++            for (uint32_t core = 0; core < 2u; ++core)
++                if ((m_cores[core].attr & 0x0040u) != 0u && m_cores[core].irqa - halfword < count)
++                    m_irqPending |= 1u << core;
++        }
++        // The SPU2 writes what it mixes to rings of 0x200 halfwords at the bottom of the sample RAM, one halfword per
++        // frame. Their contents are not kept here, but IRQA may point into them: RenderWare Audio takes its clock from
++        // there (0x800 and 0xA00 in turns: every 256 frames, 5.3 ms).
++        void stepCapture(uint32_t frames) noexcept
++        {
++            constexpr uint32_t kCaptureEnd = 0x2800u, kRing = 0x200u;
++            for (uint32_t core = 0; core < 2u; ++core)
++                if (m_cores[core].irqa < kCaptureEnd && ((m_cores[core].irqa - m_capturePosition) & (kRing - 1u)) < frames)
++                    touchRam(m_cores[core].irqa, 1u);
++            m_capturePosition = (m_capturePosition + frames) & (kRing - 1u);
++        }
+         void keyOn(Core &core, uint32_t mask);
+         void keyOff(Core &core, uint32_t mask);
+         void decodeBlock(Core &core, uint32_t index);
+@@ -121,6 +157,8 @@
+         std::array<Core, 2> m_cores{};
+         std::array<StreamRing, 2> m_stream{};
+         std::array<bool, 2> m_streamHalf{};
++        uint32_t m_irqPending = 0;
++        uint32_t m_capturePosition = 0;
+         std::vector<int16_t> m_output;
+         std::vector<int16_t> m_batch; // gow-native-pc: frames mixed by advanceTo, appended to m_output under one lock
+         std::vector<int32_t> m_mix;   // gow-native-pc: mixBatch accumulators, [core][side][frame]
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp b/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp
+--- a/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/PS2Recomp/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -690,6 +690,7 @@
+             }
+             else
+                 sound.advanceTo(soundBase + std::min(totalCycles - runStartTotal, runGrant));
++            iopServiceSoundIrq(*this);
+         }
+ 
+         void servicePendingGuestCallbacks()
+@@ -795,6 +796,22 @@
+                     outsideCycles = 0;
+                 }
+                 const uint64_t target = totalCycles + cycles;
++                // Ghost Rider: GR_IOP_DUMP=<s>: at that IOP second, its threads to the log and its RAM to gr_iop.bin.
++                static uint64_t dumpAt = []
++                {
++                    const char *text = std::getenv("GR_IOP_DUMP");
++                    return text ? static_cast<uint64_t>(std::atof(text) * 36864000.0) : ~0ull;
++                }();
++                if (target >= dumpAt)
++                {
++                    dumpAt = ~0ull;
++                    kernel.describe([](const char *text) { std::fprintf(stderr, "[gr-iop] %s\n", text); });
++                    if (std::FILE *file = std::fopen("gr_iop.bin", "wb"))
++                    {
++                        std::fwrite(memory.ram().data(), 1, memory.ram().size(), file);
++                        std::fclose(file);
++                    }
++                }
+                 while (totalCycles < target)
+                 {
+                     serviceSound();
+@@ -1053,6 +1070,7 @@
+                 pendingGuestCallbacks.emplace(totalCycles + delayCycles, ScheduledGuestCallback{function, gp, a0, a1});
+         }
+         SoundEngine &sound() override { return memory.sound(); }
++        void idleThread(IopCpuState &cpu, uint64_t cycles) override { kernel.delayCurrentUntil(totalCycles + cycles, cpu); }
+         uint32_t nativeBudget = kDefaultSlice;
+         uint64_t nativeInstructions = 0, interpretedInstructions = 0;
+         uint64_t pendingIopCycles = 0;
+diff --git a/PS2Recomp/ps2xIOP/src/native/iop_native.h b/PS2Recomp/ps2xIOP/src/native/iop_native.h
+--- a/PS2Recomp/ps2xIOP/src/native/iop_native.h
++++ b/PS2Recomp/ps2xIOP/src/native/iop_native.h
+@@ -28,6 +28,8 @@
+         // handler (used to report transfer completion to the game's driver)
+         virtual void callGuestLater(uint32_t function, uint32_t gp, uint32_t a0, uint32_t a1, uint64_t delayCycles) = 0;
+         virtual SoundEngine &sound() = 0;
++        // puts the calling IOP thread to sleep for `cycles` (a polling loop that found nothing to do)
++        virtual void idleThread(IopCpuState &cpu, uint64_t cycles) = 0;
+     };
+ 
+     struct IopNativeCall
+@@ -53,6 +55,7 @@
+     };
+ 
+     // src/native/iop_native_overrides.cpp
++    void iopServiceSoundIrq(IopNativeServices &services); // SPU2 memory interrupt -> the handler given to LIBSD
+     const IopNativeOverride *iopNativeOverrides(size_t &count);
+ 
+     struct IopNativeModule
+diff --git a/PS2Recomp/ps2xIOP/src/native/iop_native_overrides.cpp b/PS2Recomp/ps2xIOP/src/native/iop_native_overrides.cpp
+--- a/PS2Recomp/ps2xIOP/src/native/iop_native_overrides.cpp
++++ b/PS2Recomp/ps2xIOP/src/native/iop_native_overrides.cpp
+@@ -136,6 +136,7 @@
+         {
+             std::array<uint32_t, 2> handler{}, handlerGp{}, handlerArg{}; // sceSdSetTransIntrHandler per channel
+             std::array<bool, 2> blockActive{};
++            uint32_t irqHandler = 0, irqHandlerGp = 0, irqHandlerArg = 0; // sceSdSetSpu2IntrHandler
+             std::array<uint32_t, 2> blockBuffer{}, blockSize{}; // sceSdBlockTrans's IOP ring per channel
+         };
+         LibsdState g_libsd;
+@@ -155,7 +156,11 @@
+         void sdInit(IopNativeCall &c)
+         {
+             SoundEngine &sound = c.services.sound();
+-            g_libsd = {};
++            LibsdState fresh; // the interrupt handler outlives sceSdInit
++            fresh.irqHandler = g_libsd.irqHandler;
++            fresh.irqHandlerGp = g_libsd.irqHandlerGp;
++            fresh.irqHandlerArg = g_libsd.irqHandlerArg;
++            g_libsd = fresh;
+             for (uint32_t core = 0; core < 2u; ++core)
+             {
+                 sound.initCore(core);
+@@ -194,6 +199,8 @@
+         void sdSetAddr(IopNativeCall &c) { c.services.sound().setAddr(arg(c, 0), arg(c, 1)); }
+         void sdGetAddr(IopNativeCall &c) { ret(c, c.services.sound().getAddr(arg(c, 0))); }
+         void sdSetCoreAttr(IopNativeCall &c) { c.services.sound().setCoreAttr(arg(c, 0), arg(c, 1)); }
++        // Ghost Rider: #12 read the hardware register; RWA saves the interrupt enable with it when it suspends its clock
++        void sdGetCoreAttr(IopNativeCall &c) { ret(c, c.services.sound().getCoreAttr(arg(c, 0))); }
+ 
+         // #17 sceSdVoiceTrans(channel, mode, iopAddr, spuAddr, size) -> size rounded up to 64 bytes
+         void sdVoiceTrans(IopNativeCall &c)
+@@ -285,12 +292,26 @@
+         void sdSetTransIntrHandler(IopNativeCall &c)
+         {
+             const uint32_t channel = arg(c, 0) & 1u;
++            const uint32_t previous = g_libsd.handler[channel];
+             g_libsd.handler[channel] = arg(c, 1);
+             g_libsd.handlerArg[channel] = arg(c, 2);
+             g_libsd.handlerGp[channel] = c.cpu.gpr[kGp];
+-            ret(c, 0u);
++            ret(c, previous);
+         }
+ 
++        // #27 sceSdSetSpu2IntrHandler(handler, arg) -> the previous handler; #29: its argument. The sound engine raises the
++        // interrupt when a voice or a transfer reaches IRQA (iopServiceSoundIrq): RenderWare Audio streams with it.
++        void sdSetSpu2IntrHandler(IopNativeCall &c)
++        {
++            const uint32_t previous = g_libsd.irqHandler;
++            g_libsd.irqHandler = arg(c, 0);
++            g_libsd.irqHandlerArg = arg(c, 1);
++            g_libsd.irqHandlerGp = c.cpu.gpr[kGp];
++            ret(c, previous);
++        }
++        void sdGetSpu2IntrHandlerArg(IopNativeCall &c) { ret(c, g_libsd.irqHandlerArg); }
++        void sdGetTransIntrHandlerArg(IopNativeCall &c) { ret(c, g_libsd.handlerArg[arg(c, 0) & 1u]); } // #28
++
+         // #23 sceSdSetEffectAttr(core, attr *): reverb mode and depths (stored; reverb is not mixed yet)
+         void sdSetEffectAttr(IopNativeCall &c)
+         {
+@@ -317,7 +338,18 @@
+             ret(c, 0u);
+         }
+ 
++        // RenderWare's RTFSSIOP.IRX (text 0x3ee0): its reader thread polls the request queue without ever sleeping. On
++        // the PS2 it only uses spare time (priority 0x7e); here it would use a whole host core, and every RPC would run
++        // it for the full settling time. The function tests the queue and its result is not used: sleep when it is empty.
++        void rtfsQueuePoll(IopNativeCall &c)
++        {
++            constexpr uint64_t kPollCycles = 3687u; // 0.1 ms
++            if (c.memory.read32(arg(c, 0) + 0xcu) == 0u)
++                c.services.idleThread(c.cpu, kPollCycles);
++        }
++
+         const IopNativeOverride kOverrides[] = {
++            {"rtfssiop_irx", 0x34f0u, "rtfssiop queue_poll", &rtfsQueuePoll, 0x3ee0u},
+             {"mc2_d_irx", 0x0c8cu, "mc2_d read_page", &mcReadPage, 0x3400u},
+             {"mc2_d_irx", 0x0fdcu, "mc2_d write_page", &mcWritePage, 0x3400u},
+             {"mc2_d_irx", 0x0a98u, "mc2_d erase_block", &mcEraseBlock, 0x3400u},
+@@ -365,16 +397,27 @@
+             {"libsd_irx", 0x3accu, "sceSdSetAddr", &sdSetAddr, kLibsdGow2},
+             {"libsd_irx", 0x3b30u, "sceSdGetAddr", &sdGetAddr, kLibsdGow2},
+             {"libsd_irx", 0x3fecu, "sceSdSetCoreAttr", &sdSetCoreAttr, kLibsdGow2},
++            {"libsd_irx", 0x40a0u, "sceSdGetCoreAttr", &sdGetCoreAttr, kLibsdGow2},
++            {"libsd_irx", 0x41a8u, "sceSdGetTransIntrHandlerArgument", &sdGetTransIntrHandlerArg, kLibsdGow2},
+             {"libsd_irx", 0x1890u, "sceSdVoiceTrans", &sdVoiceTrans, kLibsdGow2},
+             {"libsd_irx", 0x1c70u, "sceSdBlockTrans", &sdBlockTrans, kLibsdGow2},
+             {"libsd_irx", 0x1b10u, "sceSdVoiceTransStatus", &sdVoiceTransStatus, kLibsdGow2},
+             {"libsd_irx", 0x2024u, "sceSdBlockTransStatus", &sdBlockTransStatus, kLibsdGow2},
+             {"libsd_irx", 0x0c2cu, "sceSdSetEffectAttr", &sdSetEffectAttr, kLibsdGow2},
++            {"libsd_irx", 0x41e0u, "sceSdSetSpu2IntrHandler", &sdSetSpu2IntrHandler, kLibsdGow2},
++            {"libsd_irx", 0x4208u, "sceSdGetSpu2IntrHandlerArgument", &sdGetSpu2IntrHandlerArg, kLibsdGow2},
+             {"libsd_irx", 0x416cu, "sceSdSetTransIntrHandler", &sdSetTransIntrHandler, kLibsdGow2},
+             {"libsd_irx", 0x097cu, "sceSdSetEffectWorkArea", &sdSetEffectWorkArea, kLibsdGow2},
+         };
+     }
+ 
++    void iopServiceSoundIrq(IopNativeServices &services)
++    {
++        const uint32_t cores = services.sound().takeIrq();
++        if (cores != 0u && g_libsd.irqHandler != 0u)
++            services.callGuestLater(g_libsd.irqHandler, g_libsd.irqHandlerGp, cores, g_libsd.irqHandlerArg, 0u);
++    }
++
+     const IopNativeOverride *iopNativeOverrides(size_t &count)
+     {
+         count = sizeof(kOverrides) / sizeof(kOverrides[0]);
+diff --git a/edit.py b/edit.py
+diff --git a/tools/iop/native_overrides.txt b/tools/iop/native_overrides.txt
+--- a/tools/iop/native_overrides.txt
++++ b/tools/iop/native_overrides.txt
+@@ -27,3 +27,8 @@
+ sio2man_irx 0000 ctrl_set
+ sio2man_irx 0014 ctrl_get
+ libsd_irx 1550 bus_setup
++libsd_irx 41e0 sceSdSetSpu2IntrHandler
++libsd_irx 4208 sceSdGetSpu2IntrHandlerArgument
++libsd_irx 40a0 sceSdGetCoreAttr
++libsd_irx 41a8 sceSdGetTransIntrHandlerArgument
++rtfssiop_irx 34f0 queue_poll

@@ -1,0 +1,13 @@
+Ghost Rider: a parked image taken back by a texture at a new address also sets its size (it stayed 0 and the draw came out in one colour).
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
+@@ -2146,6 +2146,8 @@
+             return false;
+         }
+         ++parkHits;
++        tex.width = std::max<uint32_t>(1u, static_cast<uint32_t>(kind >> 32)); // a new address never decoded anything
++        tex.height = std::max<uint32_t>(1u, static_cast<uint32_t>(kind >> 8) & 0xFFFFFFu);
+         tex.valid = true;
+         tex.pcsx2Hashed = false;
+         tex.dirtyBlocks = 0;

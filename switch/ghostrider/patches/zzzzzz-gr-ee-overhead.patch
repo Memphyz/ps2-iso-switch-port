@@ -1,0 +1,171 @@
+Ghost Rider: cheaper EE bookkeeping. The scheduler takes no lock when nothing is due, VU0 programs clear their state once, and the IOP walks its threads in an array.
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/PS2Recomp/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1879,6 +1879,17 @@
+ void EeScheduler::processPendingEvents()
+ {
+     assertExecutor();
++    // Ghost Rider: this runs at every return to the dispatcher, and most times nothing is due: the events, the stop and
++    // the timers all raise checkpointPending, and the deadlines are compared here. Only then take the locks below.
++    if (const uint64_t nextEvent = m_nextDeadlineCycle.load(std::memory_order_acquire);
++        !m_clock.checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u &&
++        (nextEvent == 0u || m_clock.eeCycle < nextEvent) && !gow_menu_live::pauseRequested.load(std::memory_order_acquire) &&
++        !m_stopRequested.load(std::memory_order_acquire))
++    {
++        pollGsInterrupt();
++        applyPendingPreemption();
++        return;
++    }
+     const auto pausedFor=gow_menu_live::pauseAtBoundary(m_stopRequested,m_eventMutex,m_eventCv);
+     if(pausedFor!=std::chrono::steady_clock::duration{}) {
+         std::lock_guard lock(m_eventMutex);
+@@ -1896,15 +1907,19 @@
+         }
+     }
+     pollGsInterrupt();
+-    std::deque<EeEvent> pending;
++    std::unique_lock eventLock(m_eventMutex);
++    if (!m_events.empty()) // an empty std::deque allocates too
+     {
+-        std::lock_guard lock(m_eventMutex);
++        std::deque<EeEvent> pending;
+         pending.swap(m_events);
++        eventLock.unlock();
++        for (const EeEvent &event : pending)
++        {
++            processEvent(event);
++        }
+     }
+-    for (const EeEvent &event : pending)
+-    {
+-        processEvent(event);
+-    }
++    else
++        eventLock.unlock();
+ 
+     {
+         std::lock_guard lock(m_eventMutex);
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp b/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1709,7 +1709,7 @@
+         return;
+     }
+ 
+-    m_vu0.reset();
++    m_vu0.rewind();
+     copyVu0ContextToState(ctx, m_vu0.state());
+     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
+                   vu0Data, PS2_VU0_DATA_SIZE,
+diff --git a/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1.h b/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1.h
+--- a/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -67,6 +67,13 @@
+     explicit VU1Interpreter(Unit unit = Unit::VU1);
+ 
+     void reset();
++    // Ghost Rider: before execute() on a state the caller has just written whole: the clock back to zero and no flag in
++    // flight; execute() clears the rest, so reset() would do it all twice.
++    void rewind()
++    {
++        m_cycle = 0;
++        m_flagHead = m_flagCount = 0u;
++    }
+ 
+     void execute(uint8_t *vuCode, uint32_t codeSize,
+                  uint8_t *vuData, uint32_t dataSize,
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.cpp b/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.cpp
+--- a/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.cpp
++++ b/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.cpp
+@@ -27,6 +27,7 @@
+     {
+         ++m_version; // GOW-Port: invalida la caché de beginNextReady
+         m_threads.clear();
++        m_order.clear();
+         m_semaphores.clear();
+         m_eventFlags.clear();
+         m_nextThreadId = 1;
+@@ -64,6 +65,7 @@
+             }
+             const int id = thread.id;
+             m_threads.emplace(id, std::move(thread));
++            listThreads();
+             setV0(id);
+             return true;
+         }
+@@ -79,6 +81,7 @@
+             if (it->second.stackBase != 0u)
+                 (void)m_memory.freeAllocation(it->second.stackBase);
+             m_threads.erase(it);
++            listThreads();
+             setV0(0);
+             return true;
+         }
+@@ -484,8 +487,9 @@
+     void IopKernel::wakeOneSemaphore(int id)
+     {
+         IopThread *best = nullptr;
+-        for (auto &[threadId, thread] : m_threads)
++        for (IopThread *const item : m_order)
+         {
++            IopThread &thread = *item;
+             if (thread.state != IopThreadState::Semaphore || thread.waitId != id)
+                 continue;
+             if (best == nullptr || thread.priority < best->priority)
+@@ -738,8 +742,9 @@
+         // menor id) no dependen del orden; los que siguen en Delay dan el próximo despertar.
+         IopThread *next = nullptr;
+         uint64_t idleUntil = UINT64_MAX;
+-        for (auto &[id, thread] : m_threads)
++        for (IopThread *const item : m_order)
+         {
++            IopThread &thread = *item;
+             if (thread.state == IopThreadState::Delay)
+             {
+                 if (thread.wakeCycle > currentCycle)
+@@ -797,6 +802,11 @@
+     void IopKernel::cleanupDeadThreads()
+     {
+         ++m_version; // GOW-Port: invalida la caché de beginNextReady
++        bool dead = false; // Ghost Rider: this runs after every timeslice, and almost none leaves a dead thread
++        for (const IopThread *const item : m_order)
++            dead |= item->state == IopThreadState::Dead;
++        if (!dead)
++            return;
+         for (auto thread = m_threads.begin(); thread != m_threads.end();)
+         {
+             if (thread->second.state != IopThreadState::Dead)
+@@ -808,6 +818,7 @@
+                 (void)m_memory.freeAllocation(thread->second.stackBase);
+             thread = m_threads.erase(thread);
+         }
++        listThreads();
+     }
+ 
+     void IopKernel::terminateThreadsInRange(uint32_t base, uint32_t size)
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.h b/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.h
+--- a/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.h
++++ b/PS2Recomp/ps2xIOP/src/emulator/core/iop_kernel.h
+@@ -7,6 +7,7 @@
+ #include <cstdint>
+ #include <functional>
+ #include <map>
++#include <vector>
+ 
+ namespace ps2x::iop::detail
+ {
+@@ -127,6 +128,13 @@
+ 
+         IopMemory &m_memory;
+         std::map<int, IopThread> m_threads;
++        std::vector<IopThread *> m_order; // Ghost Rider: the same threads, by id (a map's nodes stay where they are)
++        void listThreads()
++        {
++            m_order.clear();
++            for (auto &[id, thread] : m_threads)
++                m_order.push_back(&thread);
++        }
+         std::map<int, Semaphore> m_semaphores;
+         std::map<int, EventFlag> m_eventFlags;
+         uint32_t m_nextThreadId = 1;

@@ -1,0 +1,859 @@
+# Recompiler configuration for Ghost Rider (SLUS_213.06 v1.01). Stubs and [mmio] from upstream/ZarathosRecomp (GPL-3.0).
+# recompile.py fills in @ELF@, @MAP@ and @OUT@.
+[general]
+# Path to input ELF file
+input = "@ELF@"
+
+# Path to Ghidra exported function map (optional CSV)
+ghidra_output = "@MAP@"
+
+# Path to output directory
+output = "@OUT@"
+
+# Single file output mode (recommended for large games)
+single_file_output = false
+
+# Patch policy (instruction-driven handling is preferred for syscalls)
+patch_syscalls = false
+patch_cop0 = true
+patch_cache = true
+
+# Functions to stub (only names with runtime syscall/stub handlers)
+stubs = [
+  "exit@0x0025BA10",
+  "__ieee754_rem_pio2f@0x002A0730",
+  "__kernel_cosf@0x002A0C48",
+  "__kernel_sinf@0x002A16F0",
+  "scePadInit@0x003168A0",
+  "scePadInit2@0x00316A38",
+  "scePadPortOpen@0x00316C50",
+  "scePadGetDmaStr@0x00316E38",
+  "scePadRead@0x00316F90",
+  "scePadGetState@0x00317008",
+  "scePadSetReqState@0x00317088",
+  "scePadGetReqState@0x00317140",
+  "scePadInfoMode@0x003171A8",
+  "scePadSetMainMode@0x003172E0",
+  "scePadSetActDirect@0x00317398",
+  "scePadSetActAlign@0x00317460",
+  "scePadGetModVersion@0x00317558",
+  "sceGsResetGraph@0x003175C8",
+  "sceGsSetDefDispEnv@0x00317818",
+  "sceGsPutDispEnv@0x00317B90",
+  "sceGsSetDefDrawEnv@0x00317C50",
+  "sceGsSyncV@0x00317E38",
+  "sceGsSetDefStoreImage@0x00317ED0",
+  "sceGsExecStoreImage@0x00318010",
+  "sceGsSetDefDrawEnv2@0x003186A0",
+  "sceGsSwapDBuffDc@0x00318880",
+  "sceGszbufaddr@0x003188E0",
+  "sceGsPutDrawEnv@0x003189A8",
+  "sceCdSyncS@0x00318D00",
+  "sceCdInit@0x00318EC8",
+  "sceCdMmode@0x003191B0",
+  "sceCdReadClock@0x00319288",
+  "memclr@0x003193E8",
+  "sceDmaGetChan@0x00319420",
+  "sceDmaReset@0x00319448",
+  "sceDmaPutEnv@0x00319528",
+  "sceDmaSend@0x00319708",
+  "sceDmaSendN@0x00319770",
+  "sceDmaSync@0x003197F8",
+  "sceDmaPause@0x00319838",
+  "memcmp@0x0038B24C",
+  # rand@0x0038EF00 stays recompiled: the runtime stub has another range (the God of War II bubbles bug)
+  "strrchr@0x003902D0",
+  "write@0x0039A5A8",
+  "read@0x0039A628",
+  "_sceSDC@0x0039A7A8",
+  "_sceIDC@0x0039A8D8",
+  "InitThread@0x0039AC90",
+  "iWakeupThread@0x0039AD80",
+  "StartThread@0x0039AEE8",
+  "sceTtyHandler@0x0039B130",
+  "sceTtyWrite@0x0039B2C8",
+  "sceTtyRead@0x0039B440",
+  "sceTtyInit@0x0039B510",
+  "sceSifInitCmd@0x0039C868",
+  "sceSifExitCmd@0x0039CAE8",
+  "sceSifAddCmdHandler@0x0039CB38",
+  "sceSifRemoveCmdHandler@0x0039CBB0",
+  "_sceSifSendCmd@0x0039CC00",
+  "sceSifSendCmd@0x0039CD38",
+  "_sceSifCmdIntrHdlr@0x0039CDB8",
+  "sceSifWriteBackDCache@0x0039CF00",
+  "sceSifInitRpc@0x0039CFB0",
+  "_sceRpcGetFPacket@0x0039D240",
+  "_sceRpcGetFPacket2@0x0039D270",
+  "sceSifBindRpc@0x0039D5F8",
+  "sceSifCallRpc@0x0039D7D8",
+  "sceSifCheckStatRpc@0x0039D9D8",
+  "_sceFsSemInit@0x0039E048",
+  "sceFsInit@0x0039E128",
+  "sceFsReset@0x0039E3C0",
+  "sceOpen@0x0039E3F8",
+  "sceClose@0x0039E688",
+  "sceRead@0x0039E808",
+  "sceSifInitIopHeap@0x0039EAD8",
+  "sceSifAllocIopHeap@0x0039EB60",
+  "_sceSifLoadModuleBuffer@0x0039EE08",
+  "_sceSifLoadModule@0x0039F038",
+  "sceSifResetIop@0x0039F2A8",
+  "sceSifSyncIop@0x0039F400",
+  "sceSifRebootIop@0x0039F450",
+  "InitAlarm@0x0039FA78",
+  "sceDeci2Open@0x003A0AD8",
+  "sceDeci2ReqSend@0x003A0B28",
+  "sceDeci2Poll@0x003A0B58",
+  "sceDeci2ExRecv@0x003A0B88",
+  "sceDeci2ExSend@0x003A0BC0",
+  "InitTLB@0x003A0D78",
+  "__divdi3@0x003A1120",
+]
+
+# Guest functions without runtime handlers that may be referenced by address.
+# PS2Recomp keeps their guest implementation and exposes exact callable entries.
+entry_points = [
+  "DPRINT@0x0010B348",
+  "_$_9type_info@0x0014CFD8",
+  "_$_9type_info@0x001A7B20",
+  "DPRINT@0x001BEC68",
+  "DPRINT@0x001BECA0",
+  "__udivdi3@0x0025BA48",
+  "__pack_d@0x0025C018",
+  "__unpack_d@0x0025C148",
+  "_fpadd_parts@0x0025C1E8",
+  "dpadd@0x0025C428",
+  "dpsub@0x0025C480",
+  "dpmul@0x0025C4E8",
+  "dpdiv@0x0025C790",
+  "__fpcmp_parts_d@0x0025C8F8",
+  "dpcmp@0x0025CA10",
+  "litodp@0x0025CA60",
+  "dptoli@0x0025CB18",
+  "dptoul@0x0025CBB0",
+  "__make_dp@0x0025CC50",
+  "dptofp@0x0025CC80",
+  "__pack_f@0x0025CCD8",
+  "__unpack_f@0x0025CDE8",
+  "fptoui@0x0025CEA8",
+  "__make_fp@0x0025CF40",
+  "fptodp@0x0025CF70",
+  "__builtin_new@0x0025D028",
+  "__builtin_vec_new@0x0025D1C8",
+  "__terminate@0x0025D250",
+  "__throw_type_match@0x0025D278",
+  "new_eh_context@0x0025D2B0",
+  "__get_eh_info@0x0025D330",
+  "eh_context_initialize@0x0025D358",
+  "eh_context_static@0x0025D380",
+  "__get_dynamic_handler_chain@0x0025D3E8",
+  "__sjthrow@0x0025D410",
+  "__sjpopnthrow@0x0025D588",
+  "__eh_rtime_match@0x0025D6A0",
+  "old_find_exception_handler@0x0025D6F8",
+  "find_exception_handler@0x0025D7D0",
+  "get_reg_addr@0x0025D918",
+  "copy_reg@0x0025D9A0",
+  "next_stack_level@0x0025DA20",
+  "throw_helper@0x0025DAB8",
+  "__throw@0x0025DDE8",
+  "__rethrow@0x0025DFC8",
+  "__muldi3@0x0025E1B0",
+  "__cp_exception_info@0x0025E270",
+  "__start_cp_handler@0x0025E2B8",
+  "__eh_alloc@0x0025E2F0",
+  "__cplus_type_matcher@0x0025E338",
+  "__cp_push_exception@0x0025E3A8",
+  "__cp_pop_exception@0x0025E438",
+  "__uncatch_exception@0x0025E500",
+  "__check_eh_spec@0x0025E530",
+  "uncaught_exception__Fv@0x0025E7E8",
+  "what__C9exception@0x0025E820",
+  "decode_uleb128@0x0025E968",
+  "decode_sleb128@0x0025E9B0",
+  "fde_merge@0x0025EA00",
+  "end_fde_sort@0x0025EB00",
+  "count_fdes@0x0025ED68",
+  "add_fdes@0x0025EDB0",
+  "frame_init@0x0025EE38",
+  "find_fde@0x0025EF78",
+  "extract_cie_info@0x0025F060",
+  "execute_cfa_insn@0x0025F168",
+  "__register_frame_info_table@0x0025F500",
+  "__deregister_frame_info@0x0025F528",
+  "__frame_state_for@0x0025F5A0",
+  "fde_split@0x0025F778",
+  "_$_9type_info@0x0025F9A0",
+  "__eq__C9type_infoRC9type_info@0x0025F9D0",
+  "__rtti_class@0x0025FA10",
+  "dcast__C16__user_type_infoRC9type_infoiPvPC9type_infoT3@0x0025FA78",
+  "dcast__C14__si_type_infoRC9type_infoiPvPC9type_infoT3@0x0025FAA8",
+  "dcast__C17__class_type_infoRC9type_infoiPvPC9type_infoT3@0x0025FB40",
+  "before__C9type_infoRC9type_info@0x00260070",
+  "__throw_type_match_rtti@0x00260098",
+  "__is_pointer__FPv@0x00260560",
+  "__rtti_attr@0x002605D0",
+  "__dynamic_cast@0x00260678",
+  "atanf@0x0029D788",
+  "ceilf@0x0029DA30",
+  "cosf@0x0029DB08",
+  "floorf@0x0029DC10",
+  "sinf@0x0029DCF8",
+  "tanf@0x0029DDE8",
+  "atan2f@0x0029E070",
+  "expf@0x0029E198",
+  "fmodf@0x0029E310",
+  "logf@0x0029E450",
+  "powf@0x0029E598",
+  "sqrtf@0x0029EAA0",
+  "__ieee754_acosf@0x0029EBB8",
+  "__ieee754_asinf@0x0029EFE8",
+  "__ieee754_atan2f@0x0029F388",
+  "__ieee754_expf@0x0029F670",
+  "__ieee754_fmodf@0x0029F928",
+  "__ieee754_logf@0x0029FB78",
+  "__ieee754_powf@0x0029FEA0",
+  "__ieee754_sqrtf@0x002A0B10",
+  "__kernel_rem_pio2f@0x002A0DA0",
+  "__kernel_tanf@0x002A17F8",
+  "matherr@0x002A1A90",
+  "rint@0x002A1AB8",
+  "_pad_intr_hdr@0x003169F0",
+  "_send_to_iop@0x00316B38",
+  "checkModelVersion@0x00317768",
+  "cmd_sem_init@0x00318A98",
+  "cdvd_exit@0x00318B80",
+  "_sceCd_Poff_Intr@0x00318C20",
+  "PowerOffCB@0x00318C78",
+  "_sceCd_scmd_prechk@0x00318D70",
+  "WaitDma@0x00319348",
+  "CheckAddress@0x003193C0",
+  "_hi0bits@0x00321C50",
+  "_lo0bits@0x00321CD8",
+  "_i2b@0x00321D98",
+  "__mcmp@0x00322200",
+  "quorem@0x00323758",
+  "sceMc2Sync2@0x003747F8",
+  "sceMc2CheckAsync@0x003748A0",
+  "sceMc2Sync@0x003748C8",
+  "instr@0x00374998",
+  "isCorrNameSize@0x003749F8",
+  "isCorrFname@0x00374A68",
+  "isWildFit@0x00374AC8",
+  "_strtok@0x00374C48",
+  "_get_dir_nest@0x00374D68",
+  "_make_path@0x00374DB0",
+  "_sceMcFatInit@0x00374F38",
+  "_sceMcFatGetFatClustNum@0x00375000",
+  "_sceMcFatFlushFatCache@0x00375120",
+  "_sceMcFatGetNextClust@0x003752C8",
+  "_sceMcFatWriteFatData@0x00375378",
+  "_sceMcFatGetFreeClust@0x003754A8",
+  "_sceMcFatGetFreeClustSize@0x003755D8",
+  "_fat_chain_trace@0x00375830",
+  "_reset_problem_patch@0x003758C0",
+  "_sceMcFatUnFormat@0x003765E0",
+  "_SearchEntry@0x003767E8",
+  "_SetEntryByPos@0x00376EB0",
+  "_GetFreeEntrySize@0x00377058",
+  "_sceMcpInit@0x00379238",
+  "_sceMcpReadSysInfo@0x003792D0",
+  "_sceMcpWriteSysInfo@0x003793E8",
+  "_sceMcpFlushCache@0x00379588",
+  "_sceMcpWriteUserClustOnCache@0x003795F8",
+  "_sceMcpReadUserClustOnCache@0x00379990",
+  "_sceMcpIsSpeckOutBlock@0x00379B10",
+  "sceMc2SifCallback@0x00379E40",
+  "sceDbcGetModVersion@0x0037AD48",
+  "sceDbcInit@0x0037ADA0",
+  "sceDbcSetWorkAddr@0x0037B040",
+  "sceDbcGetConnection@0x0037B2A8",
+  "GetRomName@0x0037B548",
+  "IsT10K@0x0037B5B8",
+  "sceScfGetTimeZone@0x0037B608",
+  "sceScfGetSummerTime@0x0037B660",
+  "tobcd@0x0037B6C8",
+  "frombcd@0x0037B6F8",
+  "adddate@0x0037B7E8",
+  "subdate@0x0037B8A0",
+  "addhour@0x0037B948",
+  "subhour@0x0037B978",
+  "AdjustTime@0x0037B9A0",
+  "sceScfGetLocalTimefromRTC@0x0037BA30",
+  "std@0x0038C278",
+  "fiprintf@0x0038C3C8",
+  "atoi@0x0038DEA8",
+  "getenv@0x0038DF38",
+  "_hi0bits@0x00398E50",
+  "_lo0bits@0x00398ED8",
+  "__mcmp@0x00399430",
+  "VSync@0x0039A470",
+  "VSync2@0x0039A500",
+  "sbrk@0x0039A6D8",
+  "topThread@0x0039ABB8",
+  "DelayThread@0x0039AE20",
+  "_DelayThreadHandler@0x0039B060",
+  "QueuePeekWriteDone@0x0039B0B0",
+  "QueuePeekReadDone@0x0039B0F0",
+  "kputchar@0x0039B5D0",
+  "deci2Putchar@0x0039B608",
+  "serialPutchar@0x0039B6B8",
+  "ftoi@0x0039B6F0",
+  "printfloat@0x0039B780",
+  "_sceSnprintf@0x0039B958",
+  "_sceSnprintf_pf@0x0039C6C0",
+  "isceSifSendCmd@0x0039CD78",
+  "_request_end@0x0039D2B0",
+  "_alarm_rdata@0x0039D380",
+  "_request_rdata@0x0039D3C0",
+  "_search_svdata@0x0039D498",
+  "_alarm_bind@0x0039D4E8",
+  "_request_bind@0x0039D528",
+  "_request_call@0x0039D748",
+  "_sceFsIobSemaMK@0x0039DA30",
+  "new_iob@0x0039DAA8",
+  "sceFsSifCallRpc@0x0039DB30",
+  "get_iob@0x0039DC20",
+  "_sceFs_Rcv_Intr@0x0039DC90",
+  "_sceFsWaitS@0x0039E0A0",
+  "_sceFs_Poff_Intr@0x0039E0E0",
+  "_lf_bind@0x0039EC78",
+  "DIntr@0x0039F560",
+  "supplement_crt0@0x0039F5C8",
+  "kCopy@0x0039F630",
+  "kFindAddress@0x0039F668",
+  "InitSystemCallTableAddress@0x0039F6C0",
+  "_InitSys@0x0039F7D0",
+  "kCopy@0x0039F848",
+  "PatchIsNeeded@0x0039F890",
+  "InitExecPS2@0x0039F8F8",
+  "kCopy@0x0039F9A8",
+  "kCopy@0x0039FA30",
+  "SetT2@0x0039FB50",
+  "InitTimer@0x0039FBF0",
+  "StartTimerSystemTime@0x0039FD50",
+  "SetNextComp@0x0039FDE8",
+  "InsertAlarm@0x0039FF78",
+  "UnlinkAlarm@0x003A0000",
+  "cbTimerHandler@0x003A0038",
+  "iGetTimerSystemTime@0x003A02E0",
+  "iAllocTimerCounter@0x003A0338",
+  "AllocTimerCounter@0x003A03A8",
+  "iStartTimerCounter@0x003A0400",
+  "iSetTimerHandler@0x003A0530",
+  "SetTimerHandler@0x003A0628",
+  "SetTimerAlarm@0x003A07D8",
+  "iSetTimerAlarm@0x003A0908",
+  "sceSifExecNotifyHandler@0x003A0A30",
+  "kputs@0x003A0C08",
+  "kCopy@0x003A0C48",
+  "InitTLBFunctions@0x003A0CA0",
+  "InitTLB32MB@0x003A0DB8",
+  "_kExitTLBHandler@0x003A1000",
+  "__fixdfdi@0x003A1810",
+  "__fixsfdi@0x003A1870",
+  "__fixunsdfdi@0x003A18B0",
+  "__fixunssfdi@0x003A19A0",
+  "__floatdidf@0x003A1A98",
+  "__floatdisf@0x003A1B30",
+  "__moddi3@0x003A1C10",
+  "__umoddi3@0x003A2278",
+]
+
+# Legacy compatibility field. The analyzer no longer auto-populates skip entries.
+skip = []
+
+# Detected MMIO accesses
+[mmio]
+"0x245a18" = "0x10003020"
+"0x357194" = "0x11004750"
+"0x1adcc0" = "0x10009000"
+"0x3571e4" = "0x11004810"
+"0x1ae83c" = "0x10009020"
+"0x1adc90" = "0x10009030"
+"0x3571ac" = "0x110047c0"
+"0x1adc78" = "0x1000e010"
+"0x1adcfc" = "0x1000e010"
+"0x1adcac" = "0x10009000"
+"0x1ae830" = "0x1000e010"
+"0x1adc9c" = "0x10009000"
+"0x1adc84" = "0x10009020"
+"0x1add08" = "0x10009020"
+"0x246f94" = "0x10000030"
+"0x24577c" = "0x1000a000"
+"0x1add14" = "0x10009030"
+"0x1add20" = "0x10009000"
+"0x357554" = "0x70000000"
+"0x2f4b14" = "0x1000e020"
+"0x1ae848" = "0x10009030"
+"0x3571bc" = "0x11004610"
+"0x1ae854" = "0x10009000"
+"0x357488" = "0x70000050"
+"0x245710" = "0x10009000"
+"0x2f4afc" = "0x1000d000"
+"0x246f88" = "0x10000020"
+"0x246f08" = "0x10000010"
+"0x2f3e48" = "0x1000a000"
+"0x2f529c" = "0x1000d000"
+"0x246f30" = "0x10000010"
+"0x2457e8" = "0x10003c00"
+"0x2458ac" = "0x10003020"
+"0x2f4920" = "0x1000d010"
+"0x24591c" = "0x10009000"
+"0x245938" = "0x10009030"
+"0x245954" = "0x10009010"
+"0x245970" = "0x10009020"
+"0x2f541c" = "0x1000d000"
+"0x2f5000" = "0x1000e010"
+"0x286908" = "0x10003c00"
+"0x24598c" = "0x1000a000"
+"0x2459a8" = "0x1000a030"
+"0x357674" = "0x70000004"
+"0x2459c4" = "0x1000a010"
+"0x2459e0" = "0x1000a020"
+"0x2f48c8" = "0x1000e020"
+"0x2459fc" = "0x10003c00"
+"0x246f1c" = "0x10000010"
+"0x246f7c" = "0x10000000"
+"0x2f5288" = "0x1000d010"
+"0x246fa4" = "0x10000010"
+"0x286840" = "0x10003c10"
+"0x2f4934" = "0x1000d000"
+"0x28684c" = "0x10003c20"
+"0x2868c4" = "0x10003000"
+"0x2868f8" = "0x10009000"
+"0x2f48b0" = "0x1000d000"
+"0x286900" = "0x1000a000"
+"0x2f3900" = "0x10003020"
+"0x2f4130" = "0x1000e010"
+"0x2f3968" = "0x10003020"
+"0x2f3e34" = "0x1000a030"
+"0x2f3e3c" = "0x1000a020"
+"0x35720c" = "0x11004790"
+"0x2f40dc" = "0x1000d000"
+"0x2f40f4" = "0x1000e020"
+"0x3a0264" = "0x10001000"
+"0x2f4144" = "0x1000d080"
+"0x2f4568" = "0x1000d000"
+"0x2f4150" = "0x1000d010"
+"0x2f4164" = "0x1000d000"
+"0x2f4b64" = "0x1000d080"
+"0x2f433c" = "0x1000d000"
+"0x2f5304" = "0x1000d000"
+"0x2f4354" = "0x1000e020"
+"0x2f4580" = "0x1000e020"
+"0x2f4900" = "0x1000e010"
+"0x2f4914" = "0x1000d080"
+"0x3571f4" = "0x11004830"
+"0x2f4fac" = "0x1000d000"
+"0x2f4b50" = "0x1000e010"
+"0x2f4b70" = "0x1000d010"
+"0x39a550" = "0x1000f000"
+"0x2f4b84" = "0x1000d000"
+"0x2f4de0" = "0x1000d000"
+"0x2f4df8" = "0x1000e020"
+"0x2f4e30" = "0x1000e010"
+"0x2f4e44" = "0x1000d080"
+"0x2f4e50" = "0x1000d010"
+"0x2f4e64" = "0x1000d000"
+"0x2f4fc4" = "0x1000e020"
+"0x2f5014" = "0x1000d080"
+"0x2f5020" = "0x1000d010"
+"0x2f5034" = "0x1000d000"
+"0x2f5214" = "0x1000d000"
+"0x2f522c" = "0x1000e020"
+"0x357464" = "0x70000000"
+"0x2f5268" = "0x1000e010"
+"0x2f527c" = "0x1000d080"
+"0x2f5700" = "0x1000e020"
+"0x2f531c" = "0x1000e020"
+"0x2f5394" = "0x1000d000"
+"0x2f53ac" = "0x1000e020"
+"0x2f53e8" = "0x1000e010"
+"0x2f53fc" = "0x1000d080"
+"0x2f5408" = "0x1000d010"
+"0x2f5484" = "0x1000d000"
+"0x2f549c" = "0x1000e020"
+"0x2f56e8" = "0x1000d000"
+"0x2f5870" = "0x10003820"
+"0x2f5888" = "0x10003820"
+"0x2f5890" = "0x10003c20"
+"0x2f5894" = "0x1000e000"
+"0x2f5918" = "0x1000d000"
+"0x2f5930" = "0x1000e020"
+"0x2ff4b8" = "0x1000e010"
+"0x2ffac8" = "0x1000e010"
+"0x2ffbf8" = "0x1000e010"
+"0x300124" = "0x1000e010"
+"0x316850" = "0x10003c10"
+"0x316858" = "0x10003810"
+"0x3353b0" = "0x1000d000"
+"0x3353c8" = "0x1000e020"
+"0x357170" = "0x11004710"
+"0x3a006c" = "0x10001010"
+"0x35717c" = "0x11004720"
+"0x357184" = "0x11004730"
+"0x35718c" = "0x11004740"
+"0x35719c" = "0x110047a0"
+"0x3571a4" = "0x110047b0"
+"0x3571b4" = "0x110047d0"
+"0x3571c4" = "0x11004620"
+"0x3571cc" = "0x11004630"
+"0x3571d4" = "0x11004640"
+"0x3571dc" = "0x11004650"
+"0x3571ec" = "0x11004820"
+"0x3571fc" = "0x11004840"
+"0x39fe1c" = "0x10001010"
+"0x357204" = "0x11004850"
+"0x3574b4" = "0x70000050"
+"0x357518" = "0x70000050"
+"0x3575a4" = "0x70000004"
+"0x39a48c" = "0x1000f000"
+"0x39a4b0" = "0x1000f000"
+"0x39a4e0" = "0x1000f000"
+"0x39a52c" = "0x1000f000"
+"0x39a57c" = "0x1000f000"
+"0x39b5d8" = "0x1000f130"
+"0x39fcd0" = "0x10001010"
+"0x39fd70" = "0x10001010"
+"0x3a00a4" = "0x10001000"
+"0x3a00a8" = "0x10001010"
+"0x3a00e8" = "0x10001000"
+"0x3a0200" = "0x10001000"
+"0x3a0208" = "0x10001010"
+"0x3a0238" = "0x10001000"
+"0x3a026c" = "0x10001010"
+"0x3a029c" = "0x10001000"
+"0x3a02f0" = "0x10001010"
+
+# Jump tables detected in the program
+[jump_tables]
+[[jump_tables.table]]
+address = "0x5a9360"
+entries = [
+  { index = 0, target = "0x2cb140" },
+  { index = 1, target = "0x2cb150" },
+  { index = 2, target = "0x2cb160" },
+  { index = 3, target = "0x2cb17c" },
+  { index = 4, target = "0x2cb18c" },
+  { index = 5, target = "0x2cb1a8" },
+  { index = 6, target = "0x2cb1cc" },
+  { index = 7, target = "0x2cb1dc" },
+  { index = 8, target = "0x2cb1ec" },
+  { index = 9, target = "0x2cb1fc" },
+]
+
+# Performance critical functions (may need manual optimization)
+[performance]
+critical = [
+  "sub_001033C0", # Contains heavy loops
+  "sub_00114058", # Contains heavy loops
+  "sub_00122520", # Contains heavy loops
+  "sub_001353C0", # Contains heavy loops
+  "sub_0013A160", # Contains heavy loops
+  "sub_0013BDB0", # Contains heavy loops
+  "sub_0013F7F8", # Contains heavy loops
+  "sub_001422E8", # Contains heavy loops
+  "sub_001453C8", # Contains heavy loops
+  "sub_0015DF90", # Contains heavy loops
+  "sub_001693E0", # Contains heavy loops
+  "sub_0016A1D0", # Contains heavy loops
+  "sub_001715F0", # Contains heavy loops
+  "sub_0018CED0", # Contains heavy loops
+  "sub_0018D2F8", # Contains heavy loops
+  "sub_0019B870", # Contains heavy loops
+  "sub_0019C368", # Contains heavy loops
+  "sub_001A96F0", # Contains heavy loops
+  "sub_001AF9A8", # Contains heavy loops
+  "sub_001CFB70", # Contains heavy loops
+  "sub_001CFED8", # Contains heavy loops
+  "sub_001D2BC8", # Contains heavy loops
+  "sub_001D4820", # Contains heavy loops
+  "sub_001D6448", # Contains heavy loops
+  "sub_001FFD08", # Contains heavy loops
+  "sub_00202868", # Contains heavy loops
+  "sub_00203C70", # Contains heavy loops
+  "sub_002403C0", # Contains heavy loops
+  "sub_002456E0", # Uses SIMD instructions
+  "sub_002486A8", # Contains heavy loops
+  "sub_0024EA78", # Uses SIMD instructions
+  "sub_0025B718", # Uses SIMD instructions
+  "_fpadd_parts", # Contains heavy loops
+  "__muldi3", # Uses SIMD instructions
+  "__check_eh_spec", # Contains heavy loops
+  "sub_00261CD0", # Contains heavy loops
+  "sub_00263140", # Contains heavy loops
+  "sub_0026B208", # Contains heavy loops
+  "sub_0026E950", # Contains heavy loops
+  "sub_00270CC8", # Contains heavy loops
+  "sub_00271200", # Contains heavy loops
+  "sub_00272370", # Contains heavy loops
+  "sub_00275378", # Contains heavy loops
+  "sub_00276000", # Contains heavy loops
+  "sub_00277548", # Contains heavy loops
+  "sub_00279070", # Contains heavy loops
+  "sub_0027F378", # Contains heavy loops
+  "sub_0027FF50", # Contains heavy loops
+  "sub_00281DF8", # Contains heavy loops
+  "sub_002825C0", # Contains heavy loops
+  "sub_00286270", # Contains heavy loops
+  "sub_00286830", # Uses SIMD instructions
+  "sub_002868D0", # Uses SIMD instructions
+  "sub_00286C98", # Contains heavy loops
+  "sub_00287F68", # Uses SIMD instructions
+  "sub_00288EC8", # Contains heavy loops
+  "sub_00289EA0", # Contains heavy loops
+  "sub_0028C270", # Uses SIMD instructions
+  "sub_0028E730", # Uses SIMD instructions
+  "sub_0028F520", # Contains heavy loops
+  "sub_00290BA8", # Contains heavy loops
+  "sub_002921F0", # Uses SIMD instructions
+  "sub_00292A38", # Uses SIMD instructions
+  "sub_00292C68", # Uses SIMD instructions
+  "sub_00292EA0", # Contains heavy loops
+  "sub_00293400", # Uses SIMD instructions
+  "sub_002943A0", # Uses SIMD instructions
+  "sub_00294710", # Uses SIMD instructions
+  "sub_00294B40", # Uses SIMD instructions
+  "sub_00295820", # Uses SIMD instructions
+  "sub_00296160", # Uses SIMD instructions
+  "sub_00297278", # Uses SIMD instructions
+  "sub_002987D8", # Contains heavy loops
+  "sub_00298AC8", # Contains heavy loops
+  "sub_0029A3C0", # Contains heavy loops
+  "sub_0029CD88", # Contains heavy loops
+  "__ieee754_fmodf", # Contains heavy loops
+  "__kernel_rem_pio2f", # Contains heavy loops
+  "sub_002A4B60", # Contains heavy loops
+  "sub_002A4FC0", # Uses SIMD instructions
+  "sub_002A5868", # Uses SIMD instructions
+  "sub_002A6000", # Uses SIMD instructions
+  "sub_002A6470", # Uses SIMD instructions
+  "sub_002A6A50", # Uses SIMD instructions
+  "sub_002A6FF0", # Uses SIMD instructions
+  "sub_002A7CA0", # Uses SIMD instructions
+  "sub_002A8520", # Uses SIMD instructions
+  "sub_002A8EB8", # Uses SIMD instructions
+  "sub_002A9990", # Uses SIMD instructions
+  "sub_002AA2D8", # Uses SIMD instructions
+  "sub_002AAA68", # Uses SIMD instructions
+  "sub_002AB460", # Contains heavy loops
+  "sub_002AE730", # Contains heavy loops
+  "sub_002B03A8", # Contains heavy loops
+  "sub_002B3720", # Contains heavy loops
+  "sub_002B3F90", # Contains heavy loops
+  "sub_002B5648", # Contains heavy loops
+  "sub_002B5DA8", # Uses SIMD instructions
+  "sub_002B9FB0", # Uses SIMD instructions
+  "sub_002BA758", # Contains heavy loops
+  "sub_002BCA00", # Contains heavy loops
+  "sub_002BE9F0", # Contains heavy loops
+  "sub_002C0A68", # Uses SIMD instructions
+  "sub_002C1928", # Contains heavy loops
+  "sub_002C1CC0", # Contains heavy loops
+  "sub_002C6948", # Contains heavy loops
+  "sub_002C6C28", # Contains heavy loops
+  "sub_002C6EF8", # Contains heavy loops
+  "sub_002C71E0", # Contains heavy loops
+  "sub_002C7618", # Uses SIMD instructions
+  "sub_002C7F40", # Uses SIMD instructions
+  "sub_002C8B50", # Uses SIMD instructions
+  "sub_002C8D00", # Uses SIMD instructions
+  "sub_002C91F0", # Uses SIMD instructions
+  "sub_002CA4F0", # Uses SIMD instructions
+  "sub_002CA930", # Uses SIMD instructions
+  "sub_002CB310", # Contains heavy loops
+  "sub_002CBE08", # Contains heavy loops
+  "sub_002CCE88", # Contains heavy loops
+  "sub_002CDC90", # Uses SIMD instructions
+  "sub_002D07B8", # Uses SIMD instructions
+  "sub_002D1958", # Contains heavy loops
+  "sub_002D1C10", # Contains heavy loops
+  "sub_002D7FB8", # Contains heavy loops
+  "sub_002D8578", # Contains heavy loops
+  "sub_002D93A0", # Uses SIMD instructions
+  "sub_002E1738", # Uses SIMD instructions
+  "sub_002E2068", # Uses SIMD instructions
+  "sub_002E20E8", # Uses SIMD instructions
+  "sub_002E2700", # Contains heavy loops
+  "sub_002E2A68", # Contains heavy loops
+  "sub_002E3928", # Contains heavy loops
+  "sub_002EDDD8", # Contains heavy loops
+  "sub_002F0E30", # Contains heavy loops
+  "sub_002F1E20", # Uses SIMD instructions
+  "sub_002F2848", # Contains heavy loops
+  "sub_002F36B8", # Uses SIMD instructions
+  "sub_002F3E98", # Uses SIMD instructions
+  "sub_002F46A0", # Uses SIMD instructions
+  "sub_002F4838", # Uses SIMD instructions
+  "sub_002F4D38", # Uses SIMD instructions
+  "sub_002F55B8", # Uses SIMD instructions
+  "sub_002F58E0", # Contains heavy loops
+  "sub_002F5AC0", # Uses SIMD instructions
+  "sub_002F6060", # Uses SIMD instructions
+  "sub_002F6F08", # Uses SIMD instructions
+  "sub_002F7100", # Uses SIMD instructions
+  "sub_002F7B00", # Uses SIMD instructions
+  "sub_002F9800", # Uses SIMD instructions
+  "sub_002FBD78", # Contains heavy loops
+  "sub_002FC060", # Contains heavy loops
+  "sub_002FC418", # Contains heavy loops
+  "sub_002FC6F8", # Contains heavy loops
+  "sub_002FCAA8", # Contains heavy loops
+  "sub_002FDED8", # Uses SIMD instructions
+  "sub_002FE188", # Uses SIMD instructions
+  "sub_002FE568", # Uses SIMD instructions
+  "sub_002FEC88", # Contains heavy loops
+  "sub_002FEFE0", # Uses SIMD instructions
+  "sub_00300730", # Uses SIMD instructions
+  "sub_00301270", # Uses SIMD instructions
+  "sub_00301688", # Uses SIMD instructions
+  "sub_00301700", # Uses SIMD instructions
+  "sub_00301760", # Uses SIMD instructions
+  "sub_003017F0", # Uses SIMD instructions
+  "sub_00301848", # Uses SIMD instructions
+  "sub_003018D0", # Uses SIMD instructions
+  "sub_00301B28", # Uses SIMD instructions
+  "sub_00301CA0", # Uses SIMD instructions
+  "sub_00301DE8", # Uses SIMD instructions
+  "sub_00302978", # Contains heavy loops
+  "sub_00304530", # Contains heavy loops
+  "sub_00305B90", # Contains heavy loops
+  "sub_00307860", # Contains heavy loops
+  "sub_00308FB8", # Contains heavy loops
+  "sub_003099A0", # Uses SIMD instructions
+  "sub_00309B50", # Uses SIMD instructions
+  "sub_00309E40", # Uses SIMD instructions
+  "sub_00309EA8", # Uses SIMD instructions
+  "sub_0030A240", # Uses SIMD instructions
+  "sub_0030A3A8", # Uses SIMD instructions
+  "sub_0030A558", # Uses SIMD instructions
+  "sub_0030A8E8", # Uses SIMD instructions
+  "sub_0030AC80", # Uses SIMD instructions
+  "sub_0030AF08", # Uses SIMD instructions
+  "sub_0030B1B8", # Uses SIMD instructions
+  "sub_0030B440", # Uses SIMD instructions
+  "sub_0030B7F0", # Uses SIMD instructions
+  "sub_0030BBA0", # Uses SIMD instructions
+  "sub_0030BE60", # Uses SIMD instructions
+  "sub_0030C130", # Uses SIMD instructions
+  "sub_0030C8D0", # Uses SIMD instructions
+  "sub_0030CD40", # Uses SIMD instructions
+  "sub_0030CF78", # Uses SIMD instructions
+  "sub_0030D2D8", # Uses SIMD instructions
+  "sub_0030DBE8", # Contains heavy loops
+  "sub_0030E108", # Uses SIMD instructions
+  "sub_0030E338", # Uses SIMD instructions
+  "sub_0030E6E8", # Uses SIMD instructions
+  "sub_0030EFD0", # Uses SIMD instructions
+  "sub_00310478", # Contains heavy loops
+  "sub_00311D28", # Contains heavy loops
+  "sub_003135C8", # Contains heavy loops
+  "sub_00313D68", # Contains heavy loops
+  "sub_003143D0", # Contains heavy loops
+  "sub_003147C8", # Contains heavy loops
+  "sub_00314D70", # Contains heavy loops
+  "sub_003158B8", # Contains heavy loops
+  "sub_003160E0", # Contains heavy loops
+  "sub_00316838", # Uses SIMD instructions
+  "_send_to_iop", # Uses SIMD instructions
+  "sub_0031F6D0", # Contains heavy loops
+  "sub_00320448", # Contains heavy loops
+  "sub_00321DD0", # Uses SIMD instructions
+  "sub_00322800", # Uses SIMD instructions
+  "sub_00323E00", # Contains heavy loops
+  "sub_00326648", # Uses SIMD instructions
+  "sub_00326AF0", # Contains heavy loops
+  "sub_00326DB8", # Uses SIMD instructions
+  "sub_00328338", # Contains heavy loops
+  "sub_00329428", # Uses SIMD instructions
+  "sub_00331698", # Contains heavy loops
+  "sub_00332958", # Contains heavy loops
+  "sub_00334378", # Uses SIMD instructions
+  "sub_00336190", # Contains heavy loops
+  "sub_00338540", # Contains heavy loops
+  "sub_003391E0", # Uses SIMD instructions
+  "sub_0033B150", # Uses SIMD instructions
+  "sub_0033CF10", # Contains heavy loops
+  "sub_00341788", # Uses SIMD instructions
+  "sub_00343838", # Uses SIMD instructions
+  "sub_00344970", # Uses SIMD instructions
+  "sub_00347308", # Uses SIMD instructions
+  "sub_00347D98", # Uses SIMD instructions
+  "sub_00348460", # Uses SIMD instructions
+  "sub_00348910", # Uses SIMD instructions
+  "sub_00349768", # Contains heavy loops
+  "sub_0034A4C8", # Contains heavy loops
+  "sub_0034AA10", # Contains heavy loops
+  "sub_0034B498", # Uses SIMD instructions
+  "sub_0034E030", # Uses SIMD instructions
+  "sub_003514D0", # Contains heavy loops
+  "sub_00352718", # Uses SIMD instructions
+  "sub_00353A88", # Uses SIMD instructions
+  "sub_00357248", # Uses SIMD instructions
+  "sub_003572C8", # Uses SIMD instructions
+  "sub_003576B0", # Uses SIMD instructions
+  "sub_003576C0", # Uses SIMD instructions
+  "sub_003576E0", # Uses SIMD instructions
+  "sub_0035E4F8", # Contains heavy loops
+  "sub_0035F598", # Contains heavy loops
+  "sub_00367330", # Contains heavy loops
+  "sub_003676B8", # Contains heavy loops
+  "sub_00367EF0", # Contains heavy loops
+  "sub_00368838", # Contains heavy loops
+  "sub_00369180", # Uses SIMD instructions
+  "sub_003697B0", # Contains heavy loops
+  "sub_0036A2E0", # Uses SIMD instructions
+  "sub_0036A640", # Uses SIMD instructions
+  "sub_0036BC20", # Uses SIMD instructions
+  "isWildFit", # Contains heavy loops
+  "_sceMcFatGetFreeClustSize", # Uses SIMD instructions
+  "sub_00375CB0", # Uses SIMD instructions
+  "sub_00376A60", # Contains heavy loops
+  "sub_00377188", # Contains heavy loops
+  "sub_00377658", # Uses SIMD instructions
+  "sub_00377878", # Uses SIMD instructions
+  "sub_00378010", # Uses SIMD instructions
+  "sub_00378948", # Contains heavy loops
+  "sub_00378E68", # Uses SIMD instructions
+  "_sceMcpWriteUserClustOnCache", # Contains heavy loops
+  "sceDbcInit", # Contains heavy loops
+  "sub_0037E2E0", # Contains heavy loops
+  "sub_0037EA98", # Contains heavy loops
+  "sub_003806A0", # Contains heavy loops
+  "sub_00380D00", # Contains heavy loops
+  "sub_00384370", # Contains heavy loops
+  "sub_00385C40", # Contains heavy loops
+  "sub_003860B8", # Contains heavy loops
+  "sub_00386D50", # Uses SIMD instructions
+  "sub_003872C8", # Contains heavy loops
+  "sub_0038B160", # Uses SIMD instructions
+  "sub_0038B3DC", # Uses SIMD instructions
+  "sub_0038B494", # Uses SIMD instructions
+  "sub_0038B5C4", # Uses SIMD instructions
+  "sub_0038B764", # Uses SIMD instructions
+  "sub_0038B8B0", # Uses SIMD instructions
+  "sub_0038B9C8", # Uses SIMD instructions
+  "sub_0038BB10", # Uses SIMD instructions
+  "sub_0038BCC8", # Uses SIMD instructions
+  "sub_0038BE90", # Uses SIMD instructions
+  "sub_0038D0D0", # Contains heavy loops
+  "sub_0038DBE0", # Contains heavy loops
+  "sub_0038E520", # Contains heavy loops
+  "sub_0038EF90", # Uses SIMD instructions
+  "sub_00390800", # Contains heavy loops
+  "sub_00390F70", # Contains heavy loops
+  "sub_00392270", # Contains heavy loops
+  "sub_00393308", # Contains heavy loops
+  "sub_00393C68", # Contains heavy loops
+  "sub_00394E68", # Contains heavy loops
+  "sub_00395FE8", # Contains heavy loops
+  "sub_00397698", # Contains heavy loops
+  "sub_003984D8", # Contains heavy loops
+  "_sceSnprintf", # Contains heavy loops
+  "sub_003A06A8", # Uses SIMD instructions
+  "InitTLB32MB", # Uses SIMD instructions
+  "_kExitTLBHandler", # Uses SIMD instructions
+]
+

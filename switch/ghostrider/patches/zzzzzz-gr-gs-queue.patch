@@ -1,0 +1,76 @@
+Ghost Rider: the GS drawing thread takes its queue's lock once per chunk and wakes others only when they wait.
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
+@@ -255,8 +255,10 @@
+         const bool measure = m_capacityWait.enabled && !m_stop && m_pending.size() >= m_queueChunkLimit;
+         const auto began = measure ? GowQueueMetrics::Clock::now() : GowQueueMetrics::Clock::time_point{};
+         const size_t queued = m_pending.size();
++        ++m_doneWaiters;
+         m_doneCv.wait(lock, [&]
+                       { return m_stop || m_pending.size() < m_queueChunkLimit; });
++        --m_doneWaiters;
+         if (measure) m_capacityWait.add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+             GowQueueMetrics::Clock::now() - began).count()), queued);
+         waitTicks = pubDiag ? __rdtsc() - p0 : 0u;
+@@ -288,8 +290,10 @@
+         target = m_published;
+     }
+     std::unique_lock<std::mutex> lock(m_queueMutex);
++    ++self->m_doneWaiters;
+     m_doneCv.wait(lock, [&]
+                   { return m_completed >= target || m_stop; });
++    --self->m_doneWaiters;
+ }
+ 
+ void GSThreadedBackend::WorkerLoop()
+@@ -297,11 +301,22 @@
+     ThreadNaming::SetCurrentThreadName("GSThread");
+     ThreadPriority::RaiseCurrentThread(ThreadPriority::Level::AboveNormal);
+     GSPrimitiveBatch draw;
++    // Ghost Rider: one lock per chunk (the last one is finished and the next one taken together), and a wake-up only when
++    // somebody waits.
++    std::vector<uint8_t> chunk;
++    bool done = false;
+     for (;;)
+     {
+-        std::vector<uint8_t> chunk;
+         {
+             std::unique_lock<std::mutex> lock(m_queueMutex);
++            if (done)
++            {
++                ++m_completed;
++                if (m_spare.size() < 64u)
++                    m_spare.push_back(std::move(chunk));
++                if (m_doneWaiters)
++                    m_doneCv.notify_all();
++            }
+             m_workCv.wait(lock, [&]
+                           { return m_stop || !m_pending.empty(); });
+             if (m_stop)
+@@ -316,13 +331,7 @@
+             std::lock_guard<std::mutex> exec(m_execMutex);
+             Execute(chunk, draw);
+         }
+-        {
+-            std::lock_guard<std::mutex> lock(m_queueMutex);
+-            ++m_completed;
+-            if (m_spare.size() < 64u)
+-                m_spare.push_back(std::move(chunk));
+-        }
+-        m_doneCv.notify_all();
++        done = true;
+     }
+ }
+ 
+diff --git a/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h b/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
+--- a/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
+@@ -113,6 +113,7 @@
+     std::vector<std::vector<uint8_t>> m_spare;
+     uint64_t m_published = 0u;
+     uint64_t m_completed = 0u;
++    uint32_t m_doneWaiters = 0u; // asleep on m_doneCv, under m_queueMutex
+     bool m_stop = false;
+ 
+     mutable std::mutex m_execMutex;

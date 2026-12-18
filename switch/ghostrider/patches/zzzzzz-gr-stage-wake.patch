@@ -1,0 +1,49 @@
+Ghost Rider: the GS stage is woken once per sleep, and the SIF transfers keep their buffer.
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_stage.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_stage.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_stage.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_stage.cpp
+@@ -129,8 +129,15 @@
+                 if (!hasWork(s))
+                 {
+                     std::unique_lock<std::mutex> lock(s.mutex);
+-                    s.sleeping.store(true, std::memory_order_seq_cst);
+-                    s.work.wait(lock, [&s] { return s.stop.load(std::memory_order_relaxed) || hasWork(s); });
++                    // Ghost Rider: the producer takes `sleeping` back when it wakes the stage, so the packets it sends until
++                    // the stage really runs (its core is shared) cost it no lock; set again for each wait
++                    for (;;)
++                    {
++                        s.sleeping.store(true, std::memory_order_seq_cst);
++                        if (s.stop.load(std::memory_order_relaxed) || s.head.load(std::memory_order_seq_cst) != s.tail.load(std::memory_order_relaxed))
++                            break;
++                        s.work.wait(lock);
++                    }
+                     s.sleeping.store(false, std::memory_order_relaxed);
+                     if (!hasWork(s))
+                         return; // stop requested and nothing left
+@@ -315,9 +322,11 @@
+         else
+             std::memcpy(s.ring + offset + sizeof(Record), data, size);
+         s.head.store(head + need, std::memory_order_seq_cst);
+-        if (s.sleeping.load(std::memory_order_seq_cst))
++        if (s.sleeping.load(std::memory_order_seq_cst) && s.sleeping.exchange(false, std::memory_order_seq_cst))
+         {
+-            std::lock_guard<std::mutex> lock(s.mutex);
++            {
++                std::lock_guard<std::mutex> lock(s.mutex); // the stage is in wait() now, or has seen this packet
++            }
+             s.work.notify_one();
+         }
+     }
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp b/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+@@ -745,7 +745,8 @@
+                                                                     });
+                 }
+                 const uint32_t sizeBytes = static_cast<uint32_t>(xfer.size);
+-                std::vector<uint8_t> payload(sizeBytes);
++                static thread_local std::vector<uint8_t> payload; // Ghost Rider: kept (sound data every few ms)
++                payload.resize(sizeBytes);
+                 if (!readEeRange(rdram, xfer.src, payload.data(), sizeBytes) || !runtime->writeIopMemory(xfer.dest, payload.data(), payload.size()))
+                 {
+                     ok = false;

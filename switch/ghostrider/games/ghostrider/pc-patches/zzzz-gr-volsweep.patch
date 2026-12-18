@@ -1,0 +1,156 @@
+Ghost Rider: SPU2 volume sweeps (bit 15 of a voice volume) move in steps, and VOLX reads where they got to. They jumped to
+full volume or to silence, and RenderWare Audio, which steers by VOLX, switched between the two 94 times a second.
+
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.cpp b/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.cpp
+--- a/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.cpp
++++ b/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.cpp
+@@ -38,6 +38,32 @@
+             return (value & 0x2000u) != 0u ? 0 : 0x3FFF;
+         }
+ 
++        // One sample of a voice volume. Fixed mode applies at once; sweep mode (bit 15) moves by the rate in bits 0-6, with
++        // the envelope's step and cycle rules (psx-spx "SPU Volume and ADSR Generator"): bit 14 exponential, 13 decrease.
++        void stepVolume(uint16_t value, int32_t &now, uint32_t &counter) noexcept
++        {
++            if ((value & 0x8000u) == 0u)
++            {
++                now = static_cast<int16_t>(value << 1u);
++                return;
++            }
++            const bool decrease = (value & 0x2000u) != 0u, exponential = (value & 0x4000u) != 0u;
++            now = std::clamp(now, 0, 0x7FFF);
++            if (now == (decrease ? 0 : 0x7FFF))
++                return;
++            const int32_t shift = (value >> 2u) & 0x1F, rate = value & 3;
++            uint32_t cycles = 1u << static_cast<uint32_t>(std::max(0, shift - 11));
++            int32_t step = (decrease ? -8 + rate : 7 - rate) * (1 << std::max(0, 11 - shift));
++            if (exponential && !decrease && now > 0x6000)
++                cycles *= 4u;
++            if (exponential && decrease)
++                step = (step * now) >> 15;
++            if (++counter < cycles)
++                return;
++            counter = 0u;
++            now = std::clamp(now + step, 0, 0x7FFF);
++        }
++
+         uint32_t idOf(uint32_t entry) noexcept { return (entry >> 8u) & 0xFFu; }
+         uint32_t coreOf(uint32_t entry) noexcept { return entry & 1u; }
+         uint32_t voiceOf(uint32_t entry) noexcept { return (entry >> 1u) & 0x1Fu; }
+@@ -91,6 +117,13 @@
+         m_stream[core & 1u] = {};
+     }
+ 
++    void SoundEngine::startVolume(uint16_t value, Voice &v, uint32_t side) noexcept
++    {
++        v.volCounter[side] = 0u;
++        if ((value & 0x8000u) == 0u)
++            stepVolume(value, v.volNow[side], v.volCounter[side]);
++    }
++
+     // ---- parameters ----------------------------------------------------------------------------------------------
+ 
+     void SoundEngine::setParam(uint32_t entry, uint16_t value)
+@@ -113,8 +146,8 @@
+         }
+         switch (idOf(entry))
+         {
+-        case IdVolL: if (voice < VoicesPerCore) c.voices[voice].volL = value; break;
+-        case IdVolR: if (voice < VoicesPerCore) c.voices[voice].volR = value; break;
++        case IdVolL: if (voice < VoicesPerCore) c.voices[voice].volL = value, startVolume(value, c.voices[voice], 0u); break;
++        case IdVolR: if (voice < VoicesPerCore) c.voices[voice].volR = value, startVolume(value, c.voices[voice], 1u); break;
+         case IdPitch: if (voice < VoicesPerCore) c.voices[voice].pitch = value; break;
+         case IdAdsr1: if (voice < VoicesPerCore) c.voices[voice].adsr1 = value; break;
+         case IdAdsr2: if (voice < VoicesPerCore) c.voices[voice].adsr2 = value; break;
+@@ -145,8 +178,8 @@
+         case IdAdsr1: return v.adsr1;
+         case IdAdsr2: return v.adsr2;
+         case IdEnvx: return static_cast<uint16_t>(v.envelope);
+-        case IdVolXL: return static_cast<uint16_t>(volumeOf(v.volL) << 1);
+-        case IdVolXR: return static_cast<uint16_t>(volumeOf(v.volR) << 1);
++        case IdVolXL: return static_cast<uint16_t>(v.volNow[0]);
++        case IdVolXR: return static_cast<uint16_t>(v.volNow[1]);
+         case IdMmix: return c.mmix;
+         case IdMvolL: return c.mvolL;
+         case IdMvolR: return c.mvolR;
+@@ -406,6 +439,8 @@
+             Voice fresh{};
+             fresh.volL = v.volL;
+             fresh.volR = v.volR;
++            fresh.volNow = v.volNow;
++            fresh.volCounter = v.volCounter;
+             fresh.pitch = v.pitch;
+             fresh.adsr1 = v.adsr1;
+             fresh.adsr2 = v.adsr2;
+@@ -596,13 +631,16 @@
+             int32_t left = 0, right = 0;
+             for (uint32_t index = 0; index < VoicesPerCore; ++index)
+             {
++                Voice &v = c.voices[index];
++                stepVolume(v.volL, v.volNow[0], v.volCounter[0]);
++                stepVolume(v.volR, v.volNow[1], v.volCounter[1]);
+                 const int32_t sample = stepVoice(c, index);
+                 if (sample == 0)
+                     continue;
+                 if ((c.vmixL & (1u << index)) != 0u)
+-                    left += (sample * volumeOf(c.voices[index].volL)) >> 14;
++                    left += (sample * (v.volNow[0] >> 1)) >> 14;
+                 if ((c.vmixR & (1u << index)) != 0u)
+-                    right += (sample * volumeOf(c.voices[index].volR)) >> 14;
++                    right += (sample * (v.volNow[1] >> 1)) >> 14;
+             }
+             streamSample(core, left, right);
+             coreOut[core][0] = left;
+@@ -672,12 +710,28 @@
+             int32_t *mixR = mixL + frames;
+             for (uint32_t index = 0; index < VoicesPerCore; ++index)
+             {
+-                if (!c.voices[index].active)
++                Voice &v = c.voices[index];
++                const bool sweep = ((v.volL | v.volR) & 0x8000u) != 0u;
++                if (!v.active)
++                {
++                    for (size_t t = 0; sweep && t < frames; ++t)
++                    {
++                        stepVolume(v.volL, v.volNow[0], v.volCounter[0]);
++                        stepVolume(v.volR, v.volNow[1], v.volCounter[1]);
++                    }
+                     continue;
++                }
+                 const bool toL = (c.vmixL & (1u << index)) != 0u, toR = (c.vmixR & (1u << index)) != 0u;
+-                const int32_t volL = volumeOf(c.voices[index].volL), volR = volumeOf(c.voices[index].volR);
++                int32_t volL = v.volNow[0] >> 1, volR = v.volNow[1] >> 1;
+                 for (size_t t = 0; t < frames; ++t)
+                 {
++                    if (sweep)
++                    {
++                        stepVolume(v.volL, v.volNow[0], v.volCounter[0]);
++                        stepVolume(v.volR, v.volNow[1], v.volCounter[1]);
++                        volL = v.volNow[0] >> 1;
++                        volR = v.volNow[1] >> 1;
++                    }
+                     const int32_t sample = stepVoice(c, index);
+                     if (sample == 0)
+                         continue;
+diff --git a/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.h b/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.h
+--- a/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.h
++++ b/PS2Recomp/ps2xIOP/src/emulator/core/sound_engine.h
+@@ -95,6 +95,10 @@
+     private:
+         struct Voice
+         {
++            // Ghost Rider: the volume now (0..0x7FFF, or the fixed level), and the sweep's cycle counter, per side.
++            // RenderWare Audio moves every volume with sweeps and reads VOLX back to see where it got to.
++            std::array<int32_t, 2> volNow{};
++            std::array<uint32_t, 2> volCounter{};
+             // parameters (as the driver sets them)
+             uint16_t volL = 0, volR = 0, pitch = 0, adsr1 = 0, adsr2 = 0;
+             uint32_t ssa = 0;                // start, halfwords
+@@ -141,6 +145,7 @@
+                     touchRam(m_cores[core].irqa, 1u);
+             m_capturePosition = (m_capturePosition + frames) & (kRing - 1u);
+         }
++        static void startVolume(uint16_t value, Voice &voice, uint32_t side) noexcept;
+         void keyOn(Core &core, uint32_t mask);
+         void keyOff(Core &core, uint32_t mask);
+         void decodeBlock(Core &core, uint32_t index);

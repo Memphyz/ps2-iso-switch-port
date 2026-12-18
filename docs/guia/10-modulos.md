@@ -107,6 +107,19 @@ Hoje tudo convive em `switch/`. Ao começar o segundo jogo, o plano é mover os 
 | `switch/gow2/tools/vu1_bench/` | genérico para o VU1 do PS2Recomp | bancada no PC: tempo e digest por tarefa gravada, para provar ganho e igualdade antes de um build |
 | `switch/gow2/tools/vu1_split/` | genérico para o VU1 do PS2Recomp | teste de dependência entre tarefas seguidas do VU1 (o que uma deixa para a outra), antes de dividir o VU1 em núcleos |
 | `switch/gow2/tools/gow2_toc.py`, `gow2_hero_fix.py` | do jogo | corrigem o disco extraído da "Infernal edition": vídeos widescreen repetidos e textura da cabeça do Kratos |
+| `switch/ghostrider/` | do jogo (Ghost Rider) | cópia de `switch/gow2` sem os endereços do God of War; `patches/zz-gr-pipelined.patch` (o EE não espera a fila do GS) serve a outros jogos de RenderWare |
+| `switch/ghostrider/src/nx_bo.cpp` | genérico (nouveau) | guarda as memórias da GPU que o Mesa solta e as devolve a quem pede igual; a versão de `switch/mc3/src/nx_bo.c` cobre só as de envio |
+| `switch/ghostrider/src/gl_lock.cpp` | genérico (runtime do God of War) | trava das chamadas GL com caminho atômico; substitui a de `switch/gow` e `switch/gow2` sem mudança |
+| `switch/ghostrider/patches/zzz-gr-texture-cost.patch` | genérico (runtime do God of War) | texturas e paletas por conteúdo, e a junção de base e brilho das malhas do RenderWare |
+| `switch/ghostrider/patches/zzzzzz-gr-ee-overhead.patch`, `zzzzzz-gr-gs-queue.patch` | genérico (PS2Recomp) | despachante do EE sem travas quando não há nada pendente; fila do GS com uma trava por pacote |
+| `switch/ghostrider/patches/zzzzzz-gr-stage-wake.patch` | genérico (PS2Recomp) | a fila do GS só acorda quem dorme; buffers de DMA guardados; `FINISH` contado na montagem da lista; fim de programa da VU0 sem fila de flags; gravador de saltos `GOW_VU1_EDGES` |
+| `switch/ghostrider/tools/vu1_regions.py` | genérico (PS2Recomp) | a versão de `switch/gow2` mais o atraso do `Q` e a junção de pedaços de microcódigo que estão no mesmo laço |
+| `switch/ghostrider/tools/vu1_programs.py` | genérico (PS2) | extrai do executável todos os microprogramas da VU0 e da VU1 |
+| `switch/ghostrider/tools/zone_tour.sh`, `pgo_train.sh` | método genérico | abrem uma lista de fases, com fps, fotos, log e perfil; o segundo treina o PGO em todas elas. Dependem de `GR_START` |
+| `switch/ghostrider/tools/fix_funcmap.py` | genérico (PS2Recomp) | nada: junta `switch` cortado no mapa de funções e corrige início uma instrução tarde. **Rode em todo mapa novo** |
+| `switch/ghostrider/tools/eedis.py`, `irx_*.py` | genérico (PS2) | nada: desmontam o executável do EE e os IRX, com imports pelo nome e busca de quem chama |
+| `switch/ghostrider/tools/pc_build.sh`, `pc_run.sh`, `pc_patch.sh`, `sheet.py` | genérico (pipeline do gow-native-pc) | os nomes das pastas do jogo |
+| `switch/ghostrider/games/ghostrider/pc-patches/` | por recompilador | `-sifcmd` (comandos SIF do EE para o IOP), `-spu2irq` (interrupção e anéis de captura do SPU2, fila do `RTFSSIOP`), `-path3` (PATH3 mascarado): valem para outros jogos de RenderWare no PS2 |
 
 ## Jogos de Xbox (`switch/mc3/`)
 

@@ -1,0 +1,967 @@
+diff --git a/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_hw_backend.h b/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_hw_backend.h
+index 94fca69..60cd79b 100644
+--- a/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_hw_backend.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_hw_backend.h
+@@ -21,6 +21,8 @@ public:
+     // gow-native-pc (patch 74): a coalesced run carries one draw state for all of its primitives, so only the first one
+     // compares it with the pending batch. PS2X_GS_RUN_STATE_FAST=0 replays the per-primitive path.
+     void SubmitRun(const GSDrawState &state, const GSVertex *vertices, const uint8_t *counts, uint32_t primCount) override;
++    // Switch port (gs-mesh-path.patch): vertices and indices as bytes, straight from the queue (any alignment).
++    void SubmitMesh(const GSDrawState &state, const struct GSMeshHeader &header, const uint8_t *vertices, const uint8_t *indices);
+     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
+     void BeginTransfer(const GSTransferCommand &command) override;
+     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
+diff --git a/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h b/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
+index 2dd8291..2ad4636 100644
+--- a/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
+@@ -30,6 +30,9 @@ public:
+ 
+     void Submit(const GSPrimitiveBatch &batch) override;
+     void SubmitRun(const GSDrawState &state, const GSVertex *vertices, const uint8_t *counts, uint32_t primCount) override;
++    // Switch port (gs-mesh-path.patch): indexed triangles of one draw state, ready for the GPU.
++    void SubmitMesh(const GSDrawState &state, const struct GSMeshHeader &header, const struct GSMeshVertex *vertices, const uint16_t *indices);
++    static bool InventoryEnabled();
+     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
+ 
+     void BeginTransfer(const GSTransferCommand &command) override;
+@@ -80,6 +83,7 @@ private:
+         Run,
+         Call,
+         CallOnce, // Switch port: a heap std::function<void()>, run once and deleted
++        Mesh,     // Switch port (gs-mesh-path.patch): GSMeshHeader, vertices, indices
+     };
+ 
+     void Enqueue(Op op, const void *payload, uint32_t size);
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp
+index b5e5893..8db3fe2 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp
+@@ -203,6 +203,7 @@ namespace
+         load(a.FramebufferParameteri, "glFramebufferParameteri", graphicsMissing);
+         load(a.Viewport, "glViewport", graphicsMissing);
+         load(a.DrawArrays, "glDrawArrays", graphicsMissing);
++        load(a.DrawElements, "glDrawElements", graphicsMissing);
+         load(a.GenVertexArrays, "glGenVertexArrays", graphicsMissing);
+         load(a.DeleteVertexArrays, "glDeleteVertexArrays", graphicsMissing);
+         load(a.BindVertexArray, "glBindVertexArray", graphicsMissing);
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_gl.h b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_gl.h
+index 523f3b5..26d8201 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_gl.h
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_gl.h
+@@ -145,6 +145,7 @@ namespace GSGL
+         void (*FramebufferParameteri)(GLenum, GLenum, GLint) = nullptr;
+         void (*Viewport)(GLint, GLint, GLsizei, GLsizei) = nullptr;
+         void (*DrawArrays)(GLenum, GLint, GLsizei) = nullptr;
++        void (*DrawElements)(GLenum, GLsizei, GLenum, const void *) = nullptr; // Switch port (gs-mesh-path.patch)
+         void (*GenVertexArrays)(GLsizei, GLuint *) = nullptr;
+         void (*DeleteVertexArrays)(GLsizei, const GLuint *) = nullptr;
+         void (*BindVertexArray)(GLuint) = nullptr;
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
+index a62bca5..780253d 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gpu/gs_hw_backend.cpp
+@@ -6,6 +6,7 @@
+ #include "runtime/gow_ajustes_vivo.h"
+ #include "gs_texture_store.h"
+ #include "runtime/gs/gs_swizzle.h"
++#include "../gs_mesh.h"
+ #include "gs_gl.h"
+ #include "gs_shader_program.h"
+ #include "../gs_gpu_profile.h" // GPU-side frame timing (GOW_GS_GPU_PROFILE=1)
+@@ -85,6 +86,8 @@ layout(location = 3) in vec3 aSTQ;
+ layout(location = 4) in vec2 aUV;      // texels
+ layout(location = 5) in vec4 aUVClamp; // texels: the range the GS samples (sprites), else unbounded
+ uniform vec2 uInvSize;
++uniform float uUvMul; // 1, or 1/16 for the mesh path's 12.4 coordinates
++uniform int uZFlip;   // the mesh path's inverted Z (the per-primitive path flips its vertices)
+ noperspective out vec4 vCol;
+ flat out vec4 vColFlat;
+ noperspective out vec3 vSTQ;
+@@ -92,11 +95,12 @@ noperspective out vec2 vUV;
+ flat out vec4 vUVClamp;
+ void main()
+ {
+-    gl_Position = vec4(aPos * uInvSize * 2.0 - 1.0, aZ * 2.0 - 1.0, 1.0);
++    precise float z = uZFlip != 0 ? 1.0 - aZ : aZ;
++    gl_Position = vec4(aPos * uInvSize * 2.0 - 1.0, z * 2.0 - 1.0, 1.0);
+     vCol = aCol;
+     vColFlat = aCol;
+     vSTQ = aSTQ;
+-    vUV = aUV;
++    vUV = aUV * uUvMul;
+     vUVClamp = aUVClamp;
+ }
+ )";
+@@ -662,6 +666,14 @@ struct GSHwBackend::Impl
+           locAte = -1, locFailTint = -1, locAtst = -1, locAref = -1, locPass = -1, locBlendScale = -1, locRtTex24 = -1, locRtClamp = -1, locPxScale = -1, locAniso = -1, locTa0 = -1, locTa1 = -1, locReinterp = -1, locDate = -1, locDatm = -1, locDest = -1, locZTex = -1, locZMax = -1, locTables = -1, locRtColor = -1, locPalette = -1, locTexFmt = -1, locTexFmt2 = -1,
+           locRtFmt = -1, locRtFmt2 = -1, locTex0 = -1, locRtPx = -1, locAem = -1;
+     GLint locIndexed = -1, locLinear = -1, locWrap = -1, locIdxPalette = -1;
++    // Switch port (gs-mesh-path.patch): the pending batch when it came as meshes; `pending` is empty then
++    static constexpr uint32_t kMeshVertexCap = 60000u, kMeshIndexCap = 180000u;
++    std::unique_ptr<GSMeshVertex[]> meshVertices;
++    std::unique_ptr<uint16_t[]> meshIndices;
++    uint32_t meshNv = 0, meshNi = 0;
++    float meshMaxX = 0.0f, meshMaxY = 0.0f;
++    GLuint meshVao = 0, meshClampVbo = 0;
++    GLint locUvMul = -1, locZFlip = -1;
+     GLint locSwBlend = -1, locColClamp = -1, locAbcd = -1, locFix = -1, locZAlias = -1, locZAliasWrite = -1, locZAliasMax = -1;
+ 
+     GLuint tableTex = 0, paletteTex = 0;
+@@ -916,6 +928,7 @@ struct GSHwBackend::Impl
+         locTexFmt = loc("uTexFmt"); locTexFmt2 = loc("uTexFmt2"); locRtFmt = loc("uRtFmt"); locRtFmt2 = loc("uRtFmt2");
+         locTex0 = loc("uTex0"); locRtPx = loc("uRtPx");
+         locIndexed = loc("uIndexed"); locLinear = loc("uLinear"); locWrap = loc("uWrap"); locIdxPalette = loc("uIdxPalette");
++        locUvMul = loc("uUvMul"); locZFlip = loc("uZFlip");
+         locSwBlend = loc("uSwBlend"); locColClamp = loc("uColClamp"); locAbcd = loc("uAbcd"); locFix = loc("uFix");
+         locZAlias = loc("uZAlias"); locZAliasWrite = loc("uZAliasWrite"); locZAliasMax = loc("uZAliasMax");
+         locRtTex24 = loc("uRtTex24"); locRtClamp = loc("uRtClamp"); locPxScale = loc("uPxScale"); locAniso = loc("uAniso"); locTa0 = loc("uTa0"); locTa1 = loc("uTa1"); locAem = loc("uAem");
+@@ -974,6 +987,35 @@ struct GSHwBackend::Impl
+             for (GLuint i = 0; i < 6; ++i)
+                 g.EnableVertexAttribArray(i);
+         }
++        if (vertexRingMap)
++        {
++            // Switch port (gs-mesh-path.patch): the same program over 32-byte vertices and 16-bit indices, both in the
++            // ring. The sprites' clamp range is one unbounded value read with stride 0.
++            const float unbounded[4] = {-1e30f, -1e30f, 1e30f, 1e30f};
++            g.GenVertexArrays(1, &meshVao);
++            g.BindVertexArray(meshVao);
++            g.GenBuffers(1, &meshClampVbo);
++            g.BindBuffer(kArrayBuffer, meshClampVbo);
++            g.BufferData(kArrayBuffer, sizeof(unbounded), unbounded, kStreamDraw);
++            g.VertexAttribFormat(0, 2, kFloat, kFalse, offsetof(GSMeshVertex, x));
++            g.VertexAttribFormat(1, 1, kFloat, kFalse, offsetof(GSMeshVertex, z));
++            g.VertexAttribFormat(2, 4, kUnsignedByte, kFalse, offsetof(GSMeshVertex, r));
++            g.VertexAttribFormat(3, 3, kFloat, kFalse, offsetof(GSMeshVertex, s));
++            g.VertexAttribFormat(4, 2, 0x1403 /*UNSIGNED_SHORT*/, kFalse, offsetof(GSMeshVertex, u));
++            g.VertexAttribFormat(5, 4, kFloat, kFalse, 0);
++            for (GLuint i = 0; i < 6; ++i)
++            {
++                g.VertexAttribBinding(i, i == 5 ? 1 : 0);
++                g.EnableVertexAttribArray(i);
++            }
++            g.BindVertexBuffer(0, vbo, 0, sizeof(GSMeshVertex));
++            g.BindVertexBuffer(1, meshClampVbo, 0, 0);
++            g.BindBuffer(0x8893 /*ELEMENT_ARRAY_BUFFER*/, vbo); // part of the vertex array
++            g.BindVertexArray(vao);
++            g.BindBuffer(kArrayBuffer, vbo);
++            meshVertices = std::make_unique<GSMeshVertex[]>(kMeshVertexCap);
++            meshIndices = std::make_unique<uint16_t[]>(kMeshIndexCap);
++        }
+         buildTables();
+         {
+             shuffleProgram = GSGL::BuildRasterProgram(g, {kShuffleVs}, {kShuffleFs});
+@@ -1049,6 +1091,8 @@ struct GSHwBackend::Impl
+         std::fprintf(stderr, "[gs-hw] render-target renderer ready, scale %.2f (%s)\n", scale,
+                      reinterpret_cast<const char *>(g.GetString(kRenderer)));
+         std::fprintf(stderr, "[gs-wrap-config] group=%d\n", wrapGroupOn ? 1 : 0); // zzz-303: effective zzz-302 setting
++        if (meshVertices)
++            g_gsMeshHalf.store(0.5f / scale, std::memory_order_release); // the frontend may send meshes now
+         initialized = true;
+         return true;
+     }
+@@ -2659,6 +2703,8 @@ struct GSHwBackend::Impl
+                 dumpSkipped(s, b, "view");
+                 return;
+             }
++        if (havePending && meshNi != 0u)
++            flushPending(); // a mesh batch takes no loose primitives
+         if (havePending)
+         {
+             const uint64_t compareStart = (costOn && !stateKnown) ? costTicks() : 0u;
+@@ -2833,6 +2879,53 @@ struct GSHwBackend::Impl
+         ++stats.draws;
+     }
+ 
++    // Switch port (gs-mesh-path.patch): the checks of submit() that a plain triangle can meet, then one copy.
++    void submitMesh(const GSDrawState &s, const GSMeshHeader &h, const uint8_t *vertices, const uint8_t *indices)
++    {
++        if (!meshVertices || h.vertices > kMeshVertexCap || h.indices > kMeshIndexCap || h.indices == 0u)
++            return;
++        beginGpuSample();
++        flushShuffle();
++        for (const RenderTarget &t : targets)
++            if (t.fbp == s.context.frame.fbp && t.usedW != 0u && family16(t.psm))
++            {
++                stats.skippedPsm += h.indices / 3u;
++                return;
++            }
++        if (havePending && (meshNi == 0u || meshNv + h.vertices > kMeshVertexCap || meshNi + h.indices > kMeshIndexCap || !sameState(pendingState, s)))
++            flushPending();
++        if (!havePending)
++        {
++            pendingState = s;
++            havePending = true;
++        }
++        std::memcpy(meshVertices.get() + meshNv, vertices, static_cast<size_t>(h.vertices) * sizeof(GSMeshVertex));
++        uint16_t *out = meshIndices.get() + meshNi;
++        std::memcpy(out, indices, static_cast<size_t>(h.indices) * sizeof(uint16_t));
++        if (const uint16_t base = static_cast<uint16_t>(meshNv))
++            for (uint32_t i = 0; i < h.indices; ++i)
++                out[i] = static_cast<uint16_t>(out[i] + base);
++        meshNv += h.vertices;
++        meshNi += h.indices;
++        meshMaxX = std::max(meshMaxX, h.maxX);
++        meshMaxY = std::max(meshMaxY, h.maxY);
++        stats.draws += h.indices / 3u;
++    }
++
++    // The pending meshes in one ring chunk: vertices, then indices.
++    const void *appendMesh()
++    {
++        const Api &g = gl();
++        const size_t vertexBytes = static_cast<size_t>(meshNv) * sizeof(GSMeshVertex), indexBytes = static_cast<size_t>(meshNi) * sizeof(uint16_t);
++        static_assert(static_cast<size_t>(kMeshVertexCap) * sizeof(GSMeshVertex) + kMeshIndexCap * sizeof(uint16_t) + 64u < kRingSegmentBytes);
++        const uint32_t at = ringReserve(vertexBytes + indexBytes);
++        std::memcpy(vertexRingMap + at, meshVertices.get(), vertexBytes);
++        std::memcpy(vertexRingMap + at + vertexBytes, meshIndices.get(), indexBytes);
++        g.BindVertexArray(meshVao);
++        g.BindVertexBuffer(0, vbo, at, sizeof(GSMeshVertex));
++        return reinterpret_cast<const void *>(static_cast<uintptr_t>(at + vertexBytes));
++    }
++
+     void flushPending()
+     {
+         // patch 62: batch end (includes the draw call below)
+@@ -2851,6 +2944,15 @@ struct GSHwBackend::Impl
+         } flushCost{cost, costOn, costOn ? costTicks() : 0u};
+         ++batchSerial; // the next sprite starts a new batch: no seam with the previous one
+         flushShuffle();
++        if (havePending && meshNi != 0u)
++        {
++            havePending = false;
++            if (ensure())
++                drawOne(pendingState, pending, true);
++            meshNv = meshNi = 0u;
++            meshMaxX = meshMaxY = 0.0f;
++            return;
++        }
+         if (!havePending || pending.empty())
+         {
+             havePending = false;
+@@ -3073,6 +3175,22 @@ struct GSHwBackend::Impl
+     }
+ 
+     uint32_t ringAppend(const void *data, size_t bytes)
++    {
++        const uint32_t at = ringReserve(bytes);
++        if (at == kRingOverflow)
++            return at;
++        if (vertexRingMap)
++            std::memcpy(vertexRingMap + at, data, bytes);
++        else
++        {
++            const Api &g = gl();
++            g.BindBuffer(kArrayBuffer, vbo);
++            g.BufferSubData(kArrayBuffer, at, static_cast<GLsizeiptr>(bytes), data);
++        }
++        return at;
++    }
++
++    uint32_t ringReserve(size_t bytes)
+     {
+         const Api &g = gl();
+         const uint32_t need = static_cast<uint32_t>((bytes + 63u) & ~static_cast<size_t>(63u));
+@@ -3101,18 +3219,12 @@ struct GSHwBackend::Impl
+             vertexRingOffset = vertexRingSegment * kRingSegmentBytes;
+         }
+         const uint32_t at = vertexRingOffset;
+-        if (vertexRingMap)
+-            std::memcpy(vertexRingMap + at, data, bytes);
+-        else
+-        {
+-            g.BindBuffer(kArrayBuffer, vbo);
+-            g.BufferSubData(kArrayBuffer, at, static_cast<GLsizeiptr>(bytes), data);
+-        }
+         vertexRingOffset += need;
+         return at;
+     }
+ 
+-    void drawOne(const GSDrawState &s, const std::vector<HwVertex> &verts)
++    // mesh: draws the pending meshes (verts is empty; the debug dumps and the wrapping blend never get one)
++    void drawOne(const GSDrawState &s, const std::vector<HwVertex> &verts, bool mesh = false)
+     {
+         // patch 62: one batch, split into pre (target/viewport/blend state), uniforms, texture, vertex upload, draw, post
+         const bool costOn = cost.on;
+@@ -3131,7 +3243,7 @@ struct GSHwBackend::Impl
+         } oneCost{cost, costOn, costStart};
+         const Api &g = gl();
+         if (costOn)
+-            noteBreak(s, verts.size());
++            noteBreak(s, mesh ? meshNi : verts.size());
+         ++frameBatch;
+         if (onlyLo >= 0 && (frameBatch < onlyLo || frameBatch > onlyHi) && s.context.frame.fbp == 0 && s.context.frame.fbw == 8 && !(s.prim.tme && s.context.tex0.tbp0 == 0))
+             return;
+@@ -3151,7 +3263,7 @@ struct GSHwBackend::Impl
+         }
+         if (dumpedAt == 1 && dumped < dumpMax && dumpPresents < 0)
+             dumpPresents = 0, presentCount = 0;
+-        if (dumpPresents >= 0 && presentCount >= dumpPresents && presentCount < dumpPresents + 3 && dumped < dumpMax && (dumpAll || c.frame.fbp == 208 || c.frame.fbp == 320 || dumped < 40 || dumpAfterSkip))
++        if (!mesh && dumpPresents >= 0 && presentCount >= dumpPresents && presentCount < dumpPresents + 3 && dumped < dumpMax && (dumpAll || c.frame.fbp == 208 || c.frame.fbp == 320 || dumped < 40 || dumpAfterSkip))
+         {
+             ++dumped;
+             const HwVertex &v0 = verts[0];
+@@ -3180,7 +3292,7 @@ struct GSHwBackend::Impl
+         rt.lastDrawSeq = ++writeSeq;
+         {
+             // real extent of what was drawn (vertices clipped to the scissor), not the scissor itself
+-            float maxX = 0.0f, maxY = 0.0f;
++            float maxX = mesh ? meshMaxX : 0.0f, maxY = mesh ? meshMaxY : 0.0f;
+             for (const HwVertex &v : verts)
+             {
+                 maxX = std::max(maxX, v.x);
+@@ -3446,7 +3558,20 @@ struct GSHwBackend::Impl
+             cost.tex += costTexStart - costUni;
+             cost.texBind += costTexStart - costLookup;
+         }
+-        appendVertices(dverts);
++        g.Uniform1f(locUvMul, mesh ? 1.0f / 16.0f : 1.0f);
++        g.Uniform1i(locZFlip, mesh && zInv ? 1 : 0);
++        const void *indexAt = nullptr;
++        if (mesh)
++            indexAt = appendMesh();
++        else
++            appendVertices(dverts);
++        const auto drawAll = [&]
++        {
++            if (mesh)
++                g.DrawElements(kTriangles, static_cast<GLsizei>(meshNi), 0x1403 /*UNSIGNED_SHORT*/, indexAt);
++            else
++                g.DrawArrays(kTriangles, 0, static_cast<GLsizei>(verts.size()));
++        };
+         const uint64_t costVert = costOn ? costTicks() : 0u;
+         if (costOn)
+             cost.vert += costVert - costTexStart;
+@@ -3461,7 +3586,7 @@ struct GSHwBackend::Impl
+         g.Uniform1i(locPass, (ate && !forceNoTest) ? 1 : 0);
+         g.Uniform1i(locFailTint, 0);
+         static const int traceAt = std::getenv("GOW_GS_HW_DEPTHTRACE") ? std::atoi(std::getenv("GOW_GS_HW_DEPTHTRACE")) : -1;
+-        const bool tracing = traceAt >= 0 && presentCount >= traceAt && presentCount < traceAt + 1 && rt.depth && rt.fbp == 0;
++        const bool tracing = !mesh && traceAt >= 0 && presentCount >= traceAt && presentCount < traceAt + 1 && rt.depth && rt.fbp == 0;
+         const auto depthStats = [&](const char *when)
+         {
+             std::vector<float> dz(static_cast<size_t>(rt.glW) * rt.glH);
+@@ -3584,7 +3709,7 @@ struct GSHwBackend::Impl
+             stats.wrapDraws += issued;
+         }
+         else
+-            g.DrawArrays(kTriangles, 0, static_cast<GLsizei>(verts.size()));
++            drawAll();
+         if (volBox[1] >= volBox[0] && volBox[3] >= volBox[2])
+         {
+             const int w = volBox[1] - volBox[0] + 1, h = volBox[3] - volBox[2] + 1;
+@@ -3606,7 +3731,7 @@ struct GSHwBackend::Impl
+             if (afail == 1u) { g.DepthMask(kFalse); }
+             else if (afail == 2u) { g.ColorMask(kFalse, kFalse, kFalse, kFalse); }
+             else { g.DepthMask(kFalse); g.ColorMask(mr, mg, mb, kFalse); }
+-            g.DrawArrays(kTriangles, 0, static_cast<GLsizei>(verts.size()));
++            drawAll();
+         }
+         const uint64_t costDraw = costOn ? costTicks() : 0u;
+         if (costOn)
+@@ -3918,6 +4043,12 @@ void GSHwBackend::SubmitRun(const GSDrawState &state, const GSVertex *vertices,
+     }
+ }
+ 
++void GSHwBackend::SubmitMesh(const GSDrawState &state, const GSMeshHeader &header, const uint8_t *vertices, const uint8_t *indices)
++{
++    if (m_impl->ensure())
++        m_impl->submitMesh(state, header, vertices, indices);
++}
++
+ void GSHwBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ {
+     Impl &d = *m_impl;
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index a8428cd..66f7c83 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -6,6 +6,7 @@
+ // Switch port (switch/gow/patches/async-ram-present.patch): told when an asynchronous RAM presentation stored its frame
+ extern "C" void gow_switch_present_ready() __attribute__((weak));
+ #include "gs_diag_clock.h"
++#include "gs_mesh.h"
+ #include "ps2_log.h"
+ #include "runtime/ps2_perf.h"
+ #include "runtime/ps2_memory.h"
+@@ -413,6 +414,7 @@ namespace
+     std::atomic<uint32_t> s_debugLocalCopyCount{0};
+ }
+ 
++#include "gs_mesh_builder.inl"
+ 
+ GS::GS()
+     : m_backend(GSThreadedBackend::MakeDefault())
+@@ -446,6 +448,13 @@ GS::GS()
+ //    backend copies the record before returning (SubmitRun), so the buffer can be reused immediately.
+ void GS::submitDraw(const GSPrimitiveBatch &batch)
+ {
++    if (s_mesh.capture)
++    {
++        meshReference(batch);
++        return;
++    }
++    if (s_mesh.ni != 0u && s_mesh.owner == this)
++        flushRun();
+     if (!m_runEnabled)
+     {
+         m_backend->Submit(batch);
+@@ -481,6 +490,8 @@ void GS::submitDraw(const GSPrimitiveBatch &batch)
+ // observe the guest's packet order (see the invariants above); a no-op when no run is open.
+ void GS::flushRun()
+ {
++    if (s_mesh.ni != 0u && s_mesh.owner == this && !s_mesh.capture)
++        meshSubmit(m_backend.get()); // Switch port (gs-mesh-path.patch): the open mesh follows the same rules
+     if (!m_runValid)
+         return;
+     const uint32_t prims = m_runPrims;
+@@ -546,6 +557,8 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
+ void GS::reset()
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    s_mesh.dirty = true;
++    s_mesh.lastPrim = ~0ull;
+     std::memset(m_ctx, 0, sizeof(m_ctx));
+     m_gifInput = {}; // GOW-Port: reset tambien descarta etiquetas/registros incompletos.
+     m_prim = {};
+@@ -1246,9 +1259,20 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes, GifPathId pat
+ 
+     // GOW-Port: como maximo se retienen 15 bytes por PATH, mas el cursor de la etiqueta.
+     // No reiniciar Q/PRE ni perder el indice de registro al llegar otro fragmento.
++#include "gs_mesh_parse.inl"
+     uint32_t offset = 0u;
+     while (offset < sizeBytes)
+     {
++        if (input.registersLeft && input.registersLeft >= input.nreg && input.format == GIF_FMT_PACKED && !input.regIndex && !input.partialBytes && !input.imageBytes)
++        {
++            const uint32_t taken = meshTag(data + offset, std::min(input.registersLeft / input.nreg, (sizeBytes - offset) / (16u * input.nreg)), input.nreg, input.regs.data());
++            if (taken)
++            {
++                offset += taken * input.nreg * 16u;
++                input.registersLeft -= taken * input.nreg;
++                continue;
++            }
++        }
+         if (input.imageBytes && !input.partialBytes && sizeBytes - offset >= 16u)
+         {
+             // Mantener las subidas contiguas grandes; no llamar al backend por cada quadword.
+@@ -1694,6 +1718,19 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
+ 
+ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+ {
++    // Switch port (gs-mesh-path.patch): the mesh path rebuilds the draw state only after a register that is part of it
++    if (regAddr == GS_REG_PRIM)
++    {
++        if (value != s_mesh.lastPrim)
++            s_mesh.dirty = true;
++        s_mesh.lastPrim = value;
++    }
++    else if (regAddr > 0x05u && regAddr != 0x0Au && regAddr != 0x0Cu && regAddr != 0x0Du)
++    {
++        s_mesh.dirty = true;
++        if (regAddr == GS_REG_PRMODECONT || regAddr == GS_REG_PRMODE)
++            s_mesh.lastPrim = ~0ull;
++    }
+     const bool interestingReg =
+         regAddr == GS_REG_PRIM ||
+         regAddr == GS_REG_RGBAQ ||
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_mesh.h b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_mesh.h
+new file mode 100644
+index 0000000..b67d02a
+--- /dev/null
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_mesh.h
+@@ -0,0 +1,34 @@
++// Switch port (gs-mesh-path.patch): the direct path for triangles, from the GIF packet to the vertex ring.
++//
++// The per-primitive path builds a GSPrimitiveBatch (with the whole draw state) for every triangle, compares that state,
++// queues three 48-byte vertices, rebuilds the primitive on the render worker, converts each vertex to the 60-byte
++// HwVertex, reads them all again for their extent and copies them to the GPU. A God of War scene sends ~83,000 triangles
++// per frame that way (~69 ms of CPU per frame on the Switch). Here the GS frontend turns a PACKED tag's vertices into
++// 32-byte GPU vertices once each, with 16-bit indices for the triangles, and the worker copies them to the ring.
++//
++// Only plain triangles take it (gs_mesh_builder.inl, gsMeshEligible); everything else keeps the path above, in order.
++// GOW_GS_MESH=0 turns it off. GOW_GS_MESH_CHECK=1 also parses every packet with the per-primitive path and compares the
++// triangles and the register state bit by bit ([gs-mesh-check] every 5 s).
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++struct GSMeshVertex
++{
++    float x, y, z;     // PS2 pixels with XYOFFSET taken off and the sample centre added; Z as 0..1 of the Z format
++    uint8_t r, g, b, a;
++    float s, t, q;
++    uint16_t u, v;     // 12.4 texels (0 without FST)
++};
++static_assert(sizeof(GSMeshVertex) == 32);
++
++// A queue record: this header, the vertices, the indices.
++struct GSMeshHeader
++{
++    uint32_t vertices, indices;
++    float maxX, maxY; // extent of the vertices the triangles use
++};
++
++// Half a host pixel in PS2 pixels, published by the hardware backend once it can draw meshes; 0 = it cannot.
++inline std::atomic<float> g_gsMeshHalf{0.0f};
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_mesh_builder.inl b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_mesh_builder.inl
+new file mode 100644
+index 0000000..2064936
+--- /dev/null
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_mesh_builder.inl
+@@ -0,0 +1,126 @@
++// Switch port (gs-mesh-path.patch): see gs_mesh.h. Included once, by gs_frontend.cpp.
++
++namespace
++{
++    constexpr uint32_t kMeshMaxVertices = 4096u;
++
++    // A vertex of the GS vertex queue, as the registers gave it.
++    struct MeshQueued
++    {
++        float x, y;
++        uint32_t z;
++        uint8_t r, g, b, a;
++        float s, t, q;
++        uint16_t u, v;
++        uint8_t fog;
++        int index; // in the open mesh, -1 = not there yet
++    };
++
++    struct MeshBuilder
++    {
++        const void *owner = nullptr;
++        bool dirty = true, eligible = false;
++        uint64_t lastPrim = ~0ull;
++        GSDrawState state{};
++        float offX = 0.0f, offY = 0.0f, half = 0.0f;
++        double zMax = 1.0;
++        uint32_t zMask = 0xFFFFFFFFu;
++        bool fst = false;
++        uint32_t nv = 0, ni = 0;
++        float maxX = 0.0f, maxY = 0.0f;
++        std::array<GSMeshVertex, kMeshMaxVertices> vertices;
++        std::array<uint16_t, kMeshMaxVertices * 3u> indices;
++
++        // GOW_GS_MESH_CHECK=1
++        bool capture = false;
++        std::vector<GSMeshVertex> reference;
++        uint64_t checkedTriangles = 0, checkedTags = 0, mismatches = 0;
++        std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
++
++        void add(MeshQueued &p)
++        {
++            if (p.index >= 0)
++                return;
++            GSMeshVertex &o = vertices[nv];
++            // the same operations, in the same order, as GSHwBackend's addVertex
++            o.x = p.x - offX + half;
++            o.y = p.y - offY + half;
++            o.z = static_cast<float>(std::min(static_cast<double>(p.z & zMask) / zMax, 1.0));
++            o.r = p.r, o.g = p.g, o.b = p.b, o.a = p.a;
++            o.s = p.s, o.t = p.t, o.q = p.q;
++            o.u = fst ? p.u : uint16_t(0), o.v = fst ? p.v : uint16_t(0);
++            maxX = std::max(maxX, o.x);
++            maxY = std::max(maxY, o.y);
++            p.index = static_cast<int>(nv++);
++        }
++    };
++    MeshBuilder s_mesh;
++
++    float meshZMax(uint8_t zpsm)
++    {
++        return zpsm == 0x30 ? 4294967295.0f : (zpsm == 0x32 || zpsm == 0x3A) ? 65535.0f : 16777215.0f;
++    }
++
++    bool meshCheckOn()
++    {
++        static const bool on = [] { const char *v = std::getenv("GOW_GS_MESH_CHECK"); return v && v[0] == '1'; }();
++        return on;
++    }
++
++    // Settings that need the per-primitive path.
++    bool meshAllowed()
++    {
++        static const bool on = []
++        {
++            const char *v = std::getenv("GOW_GS_MESH"), *compact = std::getenv("PS2X_GS_COMPACT_QUEUE");
++            return !(v && v[0] == '0') && !(compact && compact[0] == '0') && !std::getenv("PS2X_GS_TRACE_TBP") && gowFogDiagStart() < 0 &&
++                   !gowFxNoShadows() && !gowFxNoAdditive3d() && !GSThreadedBackend::InventoryEnabled() && !std::getenv("GOW_GS_HW_DUMP") &&
++                   !std::getenv("GOW_GS_HW_DEPTHTRACE");
++        }();
++        return on;
++    }
++
++    // Plain triangles into a 32/24-bit frame: no 16-bit frame (channel shuffles), no wrapping blend (drawn triangle by
++    // triangle) and not the pass that inverts the Z buffer through the colour memory (recognised by its vertices).
++    bool gsMeshEligible(const GSDrawState &s)
++    {
++        const GSContext &c = s.context;
++        if (s.prim.type != GS_PRIM_TRIANGLE && s.prim.type != GS_PRIM_TRISTRIP && s.prim.type != GS_PRIM_TRIFAN)
++            return false;
++        if ((c.frame.psm != GS_PSM_CT32 && c.frame.psm != GS_PSM_CT24) || (s.colclamp & 1u) == 0u)
++            return false;
++        return !(c.frame.fbp == c.zbuf.zbp && c.frame.psm == GS_PSM_CT24 && !s.prim.tme && s.prim.abe && (c.alpha & 0xFFu) == 0xA4u);
++    }
++
++    void meshSubmit(GSRasterBackend *backend)
++    {
++        MeshBuilder &m = s_mesh;
++        if (m.ni != 0u)
++            if (auto *threaded = dynamic_cast<GSThreadedBackend *>(backend))
++                threaded->SubmitMesh(m.state, GSMeshHeader{m.nv, m.ni, m.maxX, m.maxY}, m.vertices.data(), m.indices.data());
++        m.nv = m.ni = 0u;
++        m.maxX = m.maxY = 0.0f;
++    }
++
++    // What GSHwBackend makes of a triangle of the per-primitive path.
++    void meshReference(const GSPrimitiveBatch &batch)
++    {
++        const GSDrawState &s = batch.state;
++        const float zmax = meshZMax(s.context.zbuf.psm);
++        for (int i = 0; i < 3; ++i)
++        {
++            const GSVertex &v = batch.vertices[i];
++            GSMeshVertex h;
++            h.x = v.x - static_cast<float>(s.context.xyoffset.ofx) / 16.0f + s_mesh.half;
++            h.y = v.y - static_cast<float>(s.context.xyoffset.ofy) / 16.0f + s_mesh.half;
++            double zq = std::max(v.z, 0.0);
++            if (zmax < 4294967295.0f)
++                zq = static_cast<double>(static_cast<uint64_t>(zq) & (zmax < 70000.0f ? 0xFFFFull : 0xFFFFFFull));
++            h.z = static_cast<float>(std::min(zq / zmax, 1.0));
++            h.r = v.r, h.g = v.g, h.b = v.b, h.a = v.a;
++            h.s = v.s, h.t = v.t, h.q = v.q;
++            h.u = s.prim.fst ? v.u : uint16_t(0), h.v = s.prim.fst ? v.v : uint16_t(0);
++            s_mesh.reference.push_back(h);
++        }
++    }
++}
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_mesh_parse.inl b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_mesh_parse.inl
+new file mode 100644
+index 0000000..aba9c04
+--- /dev/null
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_mesh_parse.inl
+@@ -0,0 +1,232 @@
++// Switch port (gs-mesh-path.patch): the body of GS::processGIFPacket includes this, because it works on GS's private
++// members and gs_frontend.h (6,400 generated files include it) stays as it is. See gs_mesh.h.
++//
++// meshTag parses up to `loops` whole register loops of a PACKED tag of triangles and returns how many it took
++// (0 = this tag needs the per-primitive path).
++const auto meshRefresh = [&]() -> bool
++{
++    MeshBuilder &m = s_mesh;
++    if (m.owner != this)
++    {
++        m.owner = this;
++        m.dirty = true;
++    }
++    if (!m.dirty)
++        return m.eligible;
++    const GSDrawState state = buildDrawBatch(0).state;
++    if (!(state == m.state))
++    {
++        flushRun(); // the open mesh and run carry the previous state
++        m.state = state;
++        m.offX = static_cast<float>(state.context.xyoffset.ofx) / 16.0f;
++        m.offY = static_cast<float>(state.context.xyoffset.ofy) / 16.0f;
++        const float zmax = meshZMax(state.context.zbuf.psm);
++        m.zMax = static_cast<double>(zmax);
++        m.zMask = zmax < 70000.0f ? 0xFFFFu : zmax < 4294967295.0f ? 0xFFFFFFu : 0xFFFFFFFFu;
++        m.fst = state.prim.fst;
++    }
++    m.eligible = gsMeshEligible(state);
++    m.dirty = false;
++    return m.eligible;
++};
++
++const auto meshParse = [&](const uint8_t *at, uint32_t loops, uint32_t nreg, const uint8_t *regs)
++{
++    MeshBuilder &m = s_mesh;
++    MeshQueued queue[3];
++    MeshQueued *p0 = &queue[0], *p1 = &queue[1], *p2 = &queue[2];
++    int count = m_vtxCount;
++    for (int i = 0; i < count; ++i)
++    {
++        const GSVertex &v = m_vtxQueue[i];
++        queue[i] = {v.x, v.y, static_cast<uint32_t>(v.z), v.r, v.g, v.b, v.a, v.s, v.t, v.q, v.u, v.v, v.fog, -1};
++    }
++    const GSPrimType type = m_prim.type;
++    uint8_t r = m_curR, g = m_curG, b = m_curB, a = m_curA, fog = m_curFog;
++    float s = m_curS, t = m_curT, q = m_curQ, packedQ = m_packedStQ;
++    uint16_t u = m_curU, v = m_curV;
++    uint32_t kicked = 0u;
++    bool drew = false;
++    for (uint32_t loop = 0u; loop < loops; ++loop)
++        for (uint32_t i = 0u; i < nreg; ++i, at += 16u)
++        {
++            uint32_t w[4];
++            std::memcpy(w, at, sizeof(w));
++            const uint8_t reg = regs[i];
++            switch (reg)
++            {
++            case 0x01:
++                r = static_cast<uint8_t>(w[0]), g = static_cast<uint8_t>(w[1]), b = static_cast<uint8_t>(w[2]), a = static_cast<uint8_t>(w[3]);
++                q = packedQ;
++                break;
++            case 0x02:
++                std::memcpy(&s, &w[0], 4);
++                std::memcpy(&t, &w[1], 4);
++                std::memcpy(&packedQ, &w[2], 4);
++                if (packedQ == 0.0f)
++                    packedQ = 1.0f;
++                break;
++            case 0x03:
++                u = static_cast<uint16_t>(w[0] & 0x3FFFu), v = static_cast<uint16_t>(w[1] & 0x3FFFu);
++                break;
++            case 0x0A:
++                fog = static_cast<uint8_t>(w[3] >> 4);
++                break;
++            case 0x0F:
++                break;
++            default: // XYZF2, XYZ2, XYZF3, XYZ3
++            {
++                const bool hasFog = reg == 0x04 || reg == 0x0C;
++                MeshQueued &o = count == 0 ? *p0 : count == 1 ? *p1 : *p2;
++                o = {static_cast<float>(static_cast<uint16_t>(w[0])) / 16.0f, static_cast<float>(static_cast<uint16_t>(w[1])) / 16.0f,
++                     hasFog ? (w[2] >> 4) & 0xFFFFFFu : w[2], r, g, b, a, s, t, q, u, v, hasFog ? static_cast<uint8_t>(w[3] >> 4) : fog, -1};
++                ++kicked;
++                if (++count < 3)
++                    break;
++                if (reg <= 0x05 && ((w[3] >> 15) & 1u) == 0u)
++                {
++                    if (m.nv + 3u > kMeshMaxVertices || m.ni + 3u > m.indices.size())
++                    {
++                        meshSubmit(m_backend.get());
++                        p0->index = p1->index = p2->index = -1;
++                    }
++                    m.add(*p0), m.add(*p1), m.add(*p2);
++                    m.indices[m.ni] = static_cast<uint16_t>(p0->index);
++                    m.indices[m.ni + 1u] = static_cast<uint16_t>(p1->index);
++                    m.indices[m.ni + 2u] = static_cast<uint16_t>(p2->index);
++                    m.ni += 3u;
++                    drew = true;
++                }
++                if (type == GS_PRIM_TRISTRIP)
++                {
++                    MeshQueued *free = p0;
++                    p0 = p1, p1 = p2, p2 = free;
++                    count = 2;
++                }
++                else if (type == GS_PRIM_TRIFAN)
++                {
++                    std::swap(p1, p2);
++                    count = 2;
++                }
++                else
++                    count = 0;
++                break;
++            }
++            }
++        }
++    const MeshQueued *order[3] = {p0, p1, p2};
++    for (int i = 0; i < count; ++i)
++    {
++        const MeshQueued &o = *order[i];
++        GSVertex &e = m_vtxQueue[i];
++        e.x = o.x, e.y = o.y, e.z = static_cast<double>(o.z);
++        e.r = o.r, e.g = o.g, e.b = o.b, e.a = o.a;
++        e.s = o.s, e.t = o.t, e.q = o.q, e.u = o.u, e.v = o.v, e.fog = o.fog;
++    }
++    m_vtxCount = count;
++    m_vtxIndex += kicked;
++    m_curR = r, m_curG = g, m_curB = b, m_curA = a, m_curFog = fog;
++    m_curS = s, m_curT = t, m_curQ = q, m_packedStQ = packedQ, m_curU = u, m_curV = v;
++    if (drew && m_hasPreferredDisplaySource && m.state.context.frame.fbp == m_preferredDisplayDestFbp)
++        m_hasPreferredDisplaySource = false;
++};
++
++const auto meshTag = [&](const uint8_t *at, uint32_t loops, uint32_t nreg, const uint8_t *regs) -> uint32_t
++{
++    MeshBuilder &m = s_mesh;
++    if (loops == 0u || !meshAllowed() || !m_runEnabled || !m_debugHistoryPaused || m_vtxCount > 2)
++        return 0u;
++    const float half = g_gsMeshHalf.load(std::memory_order_acquire);
++    if (half == 0.0f)
++        return 0u;
++    bool kicks = false;
++    for (uint32_t i = 0u; i < nreg; ++i)
++    {
++        if (!((0xB43Eu >> regs[i]) & 1u)) // ST, RGBAQ, UV, XYZ(F)2, XYZ(F)3, FOG, NOP
++            return 0u;
++        kicks = kicks || regs[i] == 0x04 || regs[i] == 0x05 || regs[i] == 0x0C || regs[i] == 0x0D;
++    }
++    if (!kicks || !meshRefresh())
++        return 0u;
++    if (half != m.half)
++    {
++        flushRun();
++        m.half = half;
++    }
++    if (m_runValid)
++        flushRun();
++    if (!meshCheckOn())
++    {
++        meshParse(at, loops, nreg, regs);
++        return loops;
++    }
++
++    // Check: the same loops through both paths, from the same registers.
++    loops = std::min(loops, 1000u / nreg);
++    flushRun();
++    const auto registers = [&]
++    {
++        struct R
++        {
++            uint8_t r, g, b, a, fog;
++            float s, t, q, pq;
++            uint16_t u, v;
++            int count;
++            uint64_t index;
++            bool preferred;
++            std::array<GSVertex, 3> queue;
++        } x{m_curR, m_curG, m_curB, m_curA, m_curFog, m_curS, m_curT, m_curQ, m_packedStQ, m_curU, m_curV, static_cast<int>(m_vtxCount),
++            static_cast<uint64_t>(m_vtxIndex), m_hasPreferredDisplaySource, {m_vtxQueue[0], m_vtxQueue[1], m_vtxQueue[2]}};
++        return x;
++    };
++    const auto before = registers();
++    meshParse(at, loops, nreg, regs);
++    const auto after = registers();
++    m_curR = before.r, m_curG = before.g, m_curB = before.b, m_curA = before.a, m_curFog = before.fog;
++    m_curS = before.s, m_curT = before.t, m_curQ = before.q, m_packedStQ = before.pq, m_curU = before.u, m_curV = before.v;
++    m_vtxCount = before.count;
++    m_vtxIndex = static_cast<decltype(m_vtxIndex)>(before.index);
++    m_hasPreferredDisplaySource = before.preferred;
++    for (int i = 0; i < 3; ++i)
++        m_vtxQueue[i] = before.queue[static_cast<size_t>(i)];
++    m.capture = true;
++    m.reference.clear();
++    for (uint32_t i = 0u; i < loops * nreg; ++i)
++        writeRegisterPacked(regs[i % nreg], loadLE64(at + i * 16u), loadLE64(at + i * 16u + 8u));
++    m.capture = false;
++    const auto slow = registers();
++    const auto bits = [](float x) { uint32_t y; std::memcpy(&y, &x, 4); return y; };
++    bool same = after.r == slow.r && after.g == slow.g && after.b == slow.b && after.a == slow.a && after.fog == slow.fog &&
++                bits(after.s) == bits(slow.s) && bits(after.t) == bits(slow.t) && bits(after.q) == bits(slow.q) && bits(after.pq) == bits(slow.pq) &&
++                after.u == slow.u && after.v == slow.v && after.count == slow.count && after.index == slow.index && after.preferred == slow.preferred;
++    for (int i = 0; same && i < slow.count; ++i)
++    {
++        const GSVertex &x = after.queue[static_cast<size_t>(i)], &y = slow.queue[static_cast<size_t>(i)];
++        same = bits(x.x) == bits(y.x) && bits(x.y) == bits(y.y) && x.z == y.z && x.r == y.r && x.g == y.g && x.b == y.b && x.a == y.a &&
++               bits(x.s) == bits(y.s) && bits(x.t) == bits(y.t) && bits(x.q) == bits(y.q) && x.u == y.u && x.v == y.v && x.fog == y.fog;
++    }
++    uint64_t wrong = same ? 0u : 1u;
++    if (m.ni != m.reference.size())
++        ++wrong;
++    else
++        for (uint32_t i = 0u; i < m.ni; ++i)
++            wrong += std::memcmp(&m.vertices[m.indices[i]], &m.reference[i], sizeof(GSMeshVertex)) != 0 ? 1u : 0u;
++    ++m.checkedTags;
++    m.checkedTriangles += m.ni / 3u;
++    m.mismatches += wrong;
++    static int told = 0;
++    if (wrong && told < 8)
++    {
++        ++told;
++        std::fprintf(stderr, "[gs-mesh-check] differs: prim=%d loops=%u nreg=%u registers_same=%d indices=%u reference=%zu wrong=%llu\n",
++                     static_cast<int>(m_prim.type), loops, nreg, same ? 1 : 0, m.ni, m.reference.size(), static_cast<unsigned long long>(wrong));
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now - m.lastReport >= std::chrono::seconds(5))
++    {
++        m.lastReport = now;
++        std::fprintf(stderr, "[gs-mesh-check] tags=%llu triangles=%llu mismatches=%llu\n", static_cast<unsigned long long>(m.checkedTags),
++                     static_cast<unsigned long long>(m.checkedTriangles), static_cast<unsigned long long>(m.mismatches));
++    }
++    return loops;
++};
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
+index 203f2e5..ecd76da 100644
+--- a/PS2Recomp/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
+@@ -5,6 +5,7 @@
+ #include "runtime/gs/gs_sw_backend.h"
+ #include "runtime/gs/gs_shared_present.h"
+ #include "gs_inventory.h"
++#include "gs_mesh.h"
+ #include "gs_diag_clock.h"
+ #include "ThreadPriority.h"
+ #include "ThreadNaming.h"
+@@ -348,6 +349,7 @@ void GSThreadedBackend::Execute(const std::vector<uint8_t> &chunk, GSPrimitiveBa
+         case Op::Present: return sizeof(GSPresentationRequest);
+         case Op::Call: return sizeof(const std::function<void()> *);
+         case Op::CallOnce: return sizeof(std::function<void()> *);
++        case Op::Mesh: return sizeof(GSMeshHeader);
+         }
+         return 0u;
+     };
+@@ -439,6 +441,22 @@ void GSThreadedBackend::Execute(const std::vector<uint8_t> &chunk, GSPrimitiveBa
+             checkRendererFailure();
+             break;
+         }
++        case Op::Mesh:
++        {
++            const GSMeshHeader header = readAt<GSMeshHeader>(payload);
++            const size_t vertexBytes = static_cast<size_t>(header.vertices) * sizeof(GSMeshVertex);
++            if (length != sizeof(header) + vertexBytes + static_cast<size_t>(header.indices) * sizeof(uint16_t))
++            {
++                reportRunAnomaly("mesh record malformed");
++                ++g_gsRunDrops;
++                continue;
++            }
++            if (!discardDraws())
++                if (auto *hw = dynamic_cast<GSHwBackend *>(m_inner.get()))
++                    hw->SubmitMesh(draw.state, header, payload + sizeof(header), payload + sizeof(header) + vertexBytes);
++            checkRendererFailure();
++            break;
++        }
+         case Op::Present:
+             m_inner->Present(readAt<GSPresentationRequest>(payload));
+             break;
+@@ -486,6 +504,45 @@ void GSThreadedBackend::Submit(const GSPrimitiveBatch &batch)
+     Enqueue(Op::Submit, &batch, sizeof(batch));
+ }
+ 
++bool GSThreadedBackend::InventoryEnabled()
++{
++    return GsInventory::get().enabled();
++}
++
++// Switch port (gs-mesh-path.patch)
++void GSThreadedBackend::SubmitMesh(const GSDrawState &state, const GSMeshHeader &header, const GSMeshVertex *vertices, const uint16_t *indices)
++{
++    std::lock_guard<std::mutex> lock(m_producerMutex);
++    const auto bytes = [&](const void *data, size_t size)
++    { m_open.insert(m_open.end(), static_cast<const uint8_t *>(data), static_cast<const uint8_t *>(data) + size); };
++    const auto head = [&](Op op, uint32_t size)
++    {
++        m_open.push_back(static_cast<uint8_t>(op));
++        bytes(&size, sizeof(size));
++    };
++    const uint32_t csr = _mm_getcsr();
++    if (csr != m_lastMxcsr)
++    {
++        m_lastMxcsr = csr;
++        head(Op::Mxcsr, sizeof(csr));
++        bytes(&csr, sizeof(csr));
++    }
++    if (!m_drawStateValid || !(m_lastDrawState == state))
++    {
++        std::memcpy(&m_lastDrawState, &state, sizeof(state));
++        m_drawStateValid = true;
++        head(Op::DrawState, sizeof(state));
++        bytes(&state, sizeof(state));
++    }
++    const size_t vertexBytes = static_cast<size_t>(header.vertices) * sizeof(GSMeshVertex), indexBytes = static_cast<size_t>(header.indices) * sizeof(uint16_t);
++    head(Op::Mesh, static_cast<uint32_t>(sizeof(header) + vertexBytes + indexBytes));
++    bytes(&header, sizeof(header));
++    bytes(vertices, vertexBytes);
++    bytes(indices, indexBytes);
++    if (m_open.size() >= kPublishBytes)
++        PublishLocked();
++}
++
+ // gow-native-pc (patch 66): one queue record for a run of primitives that share a state, instead of one record per
+ // primitive (5-byte header + up to 3 vertices each, producer lock and publish per primitive). The state is still sent
+ // once per change (Op::DrawState), so the worker's order and its state handling are unchanged.

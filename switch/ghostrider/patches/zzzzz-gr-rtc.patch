@@ -1,0 +1,22 @@
+Ghost Rider: the EE clock call returns Japan time, like the console.
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+@@ -517,12 +517,14 @@
+             return;
+         }
+ 
+-        std::time_t now = std::time(nullptr);
++        // Ghost Rider: the console's clock runs on Japan time (UTC+9) and the game converts it to the time zone of the
++        // system configuration. With the local time here, saves were dated 12 hours early.
++        std::time_t now = std::time(nullptr) + 9 * 60 * 60;
+         std::tm localTm{};
+ #ifdef _WIN32
+-        localtime_s(&localTm, &now);
++        gmtime_s(&localTm, &now);
+ #else
+-        localtime_r(&now, &localTm);
++        gmtime_r(&now, &localTm);
+ #endif
+ 
+         // sceCdCLOCK format (BCD fields).

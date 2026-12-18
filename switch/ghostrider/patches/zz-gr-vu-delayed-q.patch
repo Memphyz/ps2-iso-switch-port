@@ -1,0 +1,27 @@
+Ghost Rider: the Q register keeps the previous quotient until the divider is done (tools/vu1_regions.py, delayed_q).
+diff --git a/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h b/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
+--- a/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
+@@ -245,6 +245,10 @@
+     uint64_t known0 = 0xFu, known1 = 0u; // clean VF lanes along the blocks run (see runNative)
+     uint64_t blocks = 0, pairs = 0;      // diagnostics, added to NativeState on exit
+     uint32_t regionResult = 0;           // Switch port: what a region that does not chain returns
++    // Switch port: a DIV / SQRT / RSQRT shows in Q only 7 (13) cycles later, and RenderWare's loops read the previous
++    // result meanwhile. Until cycle qReady the Q operand is qOld (vu1_regions.py, delayed_q).
++    uint64_t qReady = 0;
++    float qOld = 0.0f;
+ };
+ 
+ // Return value of a native block: next pc in the low 16 bits; kEnded when the program finished; kBail when the exact
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
+--- a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
++++ b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
+@@ -1655,6 +1655,8 @@
+             // blocks stall on them and see their flags at the same cycles as the exact engine.
+             commitReadyPipelines();
+             commitReadyFlags();
++            if (m_fdiv.valid)
++                ctx.qOld = m_state.q, ctx.qReady = m_fdiv.readyCycle;
+             VU1NativeAccess::commitValuesKeepTiming(*this);
+             VU1NativeAccess::importFlags(*this);
+             ns.histCount = 0u; // the exact engine's readiness arrays hold the state in flight

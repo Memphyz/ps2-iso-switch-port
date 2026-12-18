@@ -1,0 +1,740 @@
+Ghost Rider: cheaper VU1 bookkeeping, native VU0. Entry timing remembered by the last blocks, program swaps compared where they changed, slots kept per program, PATH3 packets moved instead of copied.
+diff --git a/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h b/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
+--- a/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
++++ b/PS2Recomp/ps2xRuntime/include/runtime/ps2_vu1_native.h
+@@ -294,6 +294,20 @@
+     VU1NativeFn fn;
+ };
+ struct VU1RMemo { const uint8_t *predCyc, *cyc; uint32_t predId, id, epoch, scalar; };
++// Switch port (Ghost Rider): entry timing by the last blocks, when the newest one alone is too short to decide it.
++struct VU1RChain
++{
++    static constexpr uint32_t kMax = 5u;
++    const uint8_t *blk[kMax];
++    uint32_t id[kMax], count;
++    uint32_t outId, epoch, scalar;
++    const uint8_t *out;
++};
++struct VU1RChains { VU1RChain way[4] = {}; uint32_t next = 0u; };
++// VIF MPG's changes of the micro memory since codeChanged last ran (the VIF1/VU1 thread only); `marks` counts them, so a
++// change made elsewhere shows in the code generation and the whole memory is compared.
++struct VU1CodeDirty { uint32_t lo = 0u, hi = 0u; uint64_t marks = 0u, seen = 0u; };
++extern VU1CodeDirty g_vu1CodeDirty;
+ struct VU1RAt { const void *bt; const VU1TailDesc *tail; }; // what leaving a region needs of a block (bt: BlockTiming)
+ struct VU1RInst // a region in one NativeState; the tables it points to live as long as that state
+ {
+@@ -303,6 +317,7 @@
+     std::vector<const uint8_t *> idle;
+     std::vector<uint32_t> len;
+     std::vector<VU1RMemo> memo;
++    std::vector<VU1RChains> chains; // per edge, as memo
+     std::vector<unsigned char> slots; // the members' slots as set up the first time (NativeState::Slot, incomplete here)
+ };
+ struct VU1RBlk { const uint8_t *cyc; uint64_t start; uint32_t k, id; };
+@@ -424,6 +439,10 @@
+     VU1FlagTail regionTails[64];
+     uint32_t regionTailNext = 0, timingEpoch = 1; // epoch: a cached timing table was replaced (VU1RMemo)
+     bool regionBusy = false;
++    std::vector<std::pair<const VU1RDesc *, VU1RInst *>> regionsActive;
++    // Slots as set up before, by pc: the game swaps microprograms in and out of the same addresses all the time.
++    struct Variant { std::vector<uint8_t> code; std::vector<uint64_t> slot; };
++    std::vector<Variant> variants[2048];
+     std::vector<uint16_t> regionMiss; // entry pcs none of whose regions matched the micro memory: looked up again when it changes
+     std::vector<uint16_t> sig; // scratch: (lane << 8 | slack) of the in-flight lanes a block reads
+     using FlagRing = VU1FlagRing;
+@@ -501,7 +520,7 @@
+     static void scalarStart(VU1Interpreter &vu, uint64_t issue, uint32_t latency, bool fdiv);
+     static void commitDue(VU1Interpreter &vu); // commitReadyPipelines after a native block (FDIV/EFU-only fast path)
+     static VU1Interpreter::NativeState::Slot &slotFor(VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, uint32_t pc);
+-    static void codeChanged(VU1Interpreter::NativeState &ns, const uint8_t *code); // micro memory (16 KB) rewritten
++    static void codeChanged(VU1Interpreter::NativeState &ns, const uint8_t *code, uint64_t generations); // micro memory (16 KB) rewritten
+     static void recordMissHead(uint32_t pc); // gow-native-pc: block entry without native code, for the next native build
+     static uint64_t &laneWord(VU1Interpreter &vu, uint32_t lane);
+     template <typename F>
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
+--- a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
++++ b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_native.inl
+@@ -691,14 +691,19 @@
+     vu.m_efu = efu;
+     vu.m_efuResourceReady = efuResource;
+     vu.m_xgkick.active = xgkick;
+-    NS::BlockTiming::Cached &slot = bt.cache.size() < 16u ? bt.cache.emplace_back() : bt.cache[bt.next++ % 16u];
++    // Switch port: 64 timings (16 here), and only a replaced one ends the memos: a new one leaves every table where it was.
++    const bool replaced = bt.cache.size() >= 64u;
++    NS::BlockTiming::Cached &slot = replaced ? bt.cache[bt.next++ % 64u] : bt.cache.emplace_back();
+     slot.sig = ns.sig;
+     slot.cyc = std::move(cyc);
+     slot.id = ns.nextCycId++;
+-    ++ns.timingEpoch;
+-    for (NS::Slot &other : ns.slots) // may point into the cache slot replaced here
+-        if (other.bt == &bt)
+-            other.memoCyc = nullptr;
++    if (replaced)
++    {
++        ++ns.timingEpoch;
++        for (NS::Slot &other : ns.slots) // may point into the cache slot replaced here
++            if (other.bt == &bt)
++                other.memoCyc = nullptr;
++    }
+     if (btDiag)
+         ++vu1cost::counters.btSim;
+     return remember(slot.cyc.data(), slot.id);
+@@ -816,13 +821,24 @@
+ 
+ // The micro memory has a new generation (VIF MPG, EE writes): slots whose extent scan read a changed pair are set up again
+ // on their next use; the others keep their block (the game swaps one microprogram while the rest stays resident).
+-void VU1NativeAccess::codeChanged(VU1Interpreter::NativeState &ns, const uint8_t *code)
++VU1CodeDirty g_vu1CodeDirty;
++
++void VU1NativeAccess::codeChanged(VU1Interpreter::NativeState &ns, const uint8_t *code, uint64_t generations)
+ {
+     using NS = VU1Interpreter::NativeState;
+     // gow-native-pc: from the type, not the reference parameter (clang does not treat std::size(ref.member) as constant)
+     constexpr uint32_t kPairs = sizeof(NS::code) / 8u;
+     static_assert(kPairs == std::extent_v<decltype(NS::slots)>);
+     ++ns.codeChanges;
++    uint32_t from = 0u, to = kPairs; // pairs to compare
++    VU1CodeDirty &dirty = g_vu1CodeDirty;
++    if (generations != ~0ull) // ~0: VU0, or a task's own copy of the code; the range is the VU1 thread's
++    {
++        if (generations == dirty.marks - dirty.seen && dirty.hi != 0u) // every change since the last time came from VIF MPG
++            from = (dirty.lo >> 3) & ~7u, to = std::min(kPairs, ((dirty.hi + 63u) >> 6) * 8u);
++        dirty.seen = dirty.marks;
++        dirty.lo = dirty.hi = 0u;
++    }
+     if (!ns.codeValid)
+     {
+         for (NS::Slot &sl : ns.slots)
+@@ -839,7 +855,8 @@
+     // Switch port: a swap replaces a few overlays of the 16 KB, so equal 64-byte pieces are skipped whole, and the slots
+     // (256 KB) are visited only where their extent (a packed table) says that the code changed.
+     static_assert(kPairs % 8u == 0u);
+-    for (uint32_t i = 0; i < kPairs; i += 8u)
++    std::memset(changedBefore, 0, from * sizeof(changedBefore[0]));
++    for (uint32_t i = from; i < to; i += 8u)
+     {
+         uint64_t a[8], b[8], differ = 0u;
+         std::memcpy(a, ns.code + i * 8u, sizeof(a));
+@@ -859,10 +876,10 @@
+         }
+         std::memcpy(ns.code + i * 8u, b, sizeof(b));
+     }
+-    changedBefore[kPairs] = static_cast<uint16_t>(changed);
+     if (changed == 0u)
+         return;
+-    for (uint32_t i = 0; i < kPairs; ++i)
++    std::fill(changedBefore + to, changedBefore + kPairs + 1u, static_cast<uint16_t>(changed));
++    for (uint32_t i = from > 130u ? from - 130u : 0u; i < to; ++i) // an extent is at most 129 pairs
+     {
+         const uint32_t extent = ns.extent[i]; // the pair after the block ends the scan
+         if (extent != 0u && changedBefore[std::min<uint32_t>(kPairs, i + extent)] != changedBefore[i])
+@@ -948,6 +965,7 @@
+ // The dispatch slot of pc, set up on first use (native block lookup, timing tables).
+ VU1Interpreter::NativeState::Slot &VU1NativeAccess::slotFor(VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, uint32_t pc)
+ {
++    using NS = VU1Interpreter::NativeState;
+ #if VU1X_SUPPORTED
+     // Test-only: discard AOT registrations once, before any slots are created, to exercise the real game's JIT.
+     static const bool jitOnly = [] {
+@@ -965,9 +983,23 @@
+     VU1Interpreter::NativeState::Slot &sl = ns.slots[pc >> 3];
+     if (!sl.known && regionSetup(vu, code, codeSize, pc, true))
+         return sl;
++    bool keepVariants = !ns.diag && !ns.regionBusy && !vu1op::enabled() && vu1jit::Compiler::get() == nullptr;
++#if VU1X_SUPPORTED
++    keepVariants = keepVariants && !vu1x::enabled();
++#endif
++    if (!sl.known && keepVariants)
++        for (const NS::Variant &v : ns.variants[pc >> 3])
++        {
++            if (pc + v.code.size() > codeSize || std::memcmp(code + pc, v.code.data(), v.code.size()) != 0)
++                continue;
++            std::memcpy(static_cast<void *>(&sl), v.slot.data(), sizeof(sl));
++            ns.extent[pc >> 3] = static_cast<uint16_t>(sl.pairs + 1u);
++            regionSetup(vu, code, codeSize, pc, false);
++            return sl;
++        }
+     if (!sl.known)
+     {
+-        uint32_t words[128];
++        uint32_t words[130]; // 64 pairs, and the delay slot of a branch that is the 64th
+         ++ns.slotSetups;
+         const uint32_t count = nativeExtent(code, codeSize, pc, words);
+         sl = {};
+@@ -1074,6 +1106,16 @@
+                 if (vu1jit::Compiler *jc = vu1jit::Compiler::get()) // gow-native-pc: compile it in the background
+                     jc->noteMiss(code, ns.codeChanges, ns.jitQueuedAt, ns.jitHash, pc);
+             }
++            if (sl.fn && keepVariants && pc + (count + 1u) * 8u <= codeSize)
++            {
++                auto &list = ns.variants[pc >> 3];
++                if (list.size() >= 96u)
++                    list.erase(list.begin());
++                NS::Variant &v = list.emplace_back();
++                v.code.assign(code + pc, code + pc + (count + 1u) * 8u);
++                v.slot.resize(sizeof(sl) / 8u);
++                std::memcpy(v.slot.data(), static_cast<const void *>(&sl), sizeof(sl)); // no memo yet
++            }
+             if (sl.fn)
+                 regionSetup(vu, code, codeSize, pc, false);
+         }
+@@ -1114,6 +1156,33 @@
+     }
+ }
+ 
++// GOW_VU1_EDGES=<file> appends "<block key> <target pc>" once for each target of a block that ends in JR / JALR, the --dyn
++// list of vu1_regions.py. Run with GOW_VU1N_INLINE_CHAIN=0 (chainFull sees every exit).
++static const char *const g_vu1EdgesPath = std::getenv("GOW_VU1_EDGES");
++static VU1N_NOINLINE void vu1RecordEdge(const uint8_t *code, uint32_t pc, uint32_t pairs, uint32_t next)
++{
++    if (pairs < 2u || pairs > 64u)
++        return;
++    uint32_t branch;
++    std::memcpy(&branch, code + ((pc + (pairs - 2u) * 8u) & 0x3FF8u), sizeof(branch));
++    if ((branch >> 25) != 0x24u && (branch >> 25) != 0x25u)
++        return;
++    uint32_t words[128];
++    for (uint32_t i = 0; i < pairs; ++i)
++        std::memcpy(words + i * 2u, code + ((pc + i * 8u) & 0x3FF8u), 8u);
++    const uint64_t key = vu1n::blockKey(pc, words, pairs * 2u);
++    static std::mutex mutex;
++    static std::unordered_set<uint64_t> seen;
++    std::lock_guard<std::mutex> lock(mutex);
++    if (!seen.insert(key ^ (static_cast<uint64_t>(next & 0x3FF8u) * 0x9E3779B97F4A7C15ull)).second)
++        return;
++    if (FILE *f = std::fopen(g_vu1EdgesPath, "a"))
++    {
++        std::fprintf(f, "%016llx %04x\n", static_cast<unsigned long long>(key), next & 0x3FF8u);
++        std::fclose(f);
++    }
++}
++
+ // --- regions (Switch port, see VU1RDesc in ps2_vu1_native.h) ----------------------------------------------------------
+ namespace
+ {
+@@ -1206,8 +1275,11 @@
+         {
+             inst->desc = d;
+             inst->memo.assign(static_cast<size_t>(d->blockCount) * 2u, VU1RMemo{});
++            inst->chains.resize(static_cast<size_t>(d->blockCount) * 2u);
+             inst->built = true;
+         }
++        if (!inst->active)
++            ns.regionsActive.emplace_back(d, inst.get());
+         inst->active = true;
+         for (uint32_t i = 0; i < d->entryCount; ++i)
+         {
+@@ -1233,20 +1305,21 @@
+     for (const uint16_t at : ns.regionMiss)
+         ns.slots[at].known = false, ns.extent[at] = 0u;
+     ns.regionMiss.clear();
+-    for (auto &[d, inst] : ns.regions)
++    for (size_t next = 0; next < ns.regionsActive.size();)
+     {
+-        if (!inst->active)
+-            continue;
++        const auto [d, inst] = ns.regionsActive[next++];
+         bool gone = changedBefore == nullptr;
+         for (uint32_t k = 0; !gone && k < d->rangeCount; ++k)
+             gone = changedBefore[(d->ranges[k].pc >> 3) + d->ranges[k].words / 2u] != changedBefore[d->ranges[k].pc >> 3];
+         if (!gone)
+             continue;
+         inst->active = false;
++        ns.regionsActive[--next] = ns.regionsActive.back();
++        ns.regionsActive.pop_back();
+         for (uint32_t i = 0; i < d->entryCount; ++i)
+         {
+             const uint32_t at = d->blocks[d->entries[i]].pc >> 3;
+-            if (ns.regionAt[at] != inst.get())
++            if (ns.regionAt[at] != inst)
+                 continue;
+             ns.regionAt[at] = nullptr;
+             if (ns.extent[at] != 0u)
+@@ -1363,6 +1436,37 @@
+     VU1Interpreter &vu = *n.vu;
+     VU1Interpreter::NativeState &ns = *vu.m_native;
+     const VU1RBlk p = f.blk[(f.c - 1u) & 15u];
++    // Switch port: several predecessors decide the timing when the newest is shorter than maxLat (this game's programs
++    // branch every few pairs), and an edge sees more than one case. The blocks since the one that began maxLat cycles ago,
++    // each with its timing table, fix every ready cycle relative to `start`, as the memo's single block does.
++    VU1RChain key;
++    key.count = 0u;
++    bool whole = false;
++    if (ns.arraysReadyBy <= start)
++        for (uint32_t i = f.c; i != 0u && f.c - i < 15u && key.count < VU1RChain::kMax && !whole;)
++        {
++            const VU1RBlk &b = f.blk[--i & 15u];
++            key.blk[key.count] = b.cyc, key.id[key.count] = b.id, ++key.count;
++            whole = start - b.start >= ns.maxLat;
++        }
++    VU1RChains &chains = const_cast<VU1RInst &>(r).chains[edge];
++    if (whole)
++    {
++        key.scalar = scalarKey(vu, *static_cast<const VU1Interpreter::NativeState::BlockTiming *>(r.at[k].bt), start);
++        for (const VU1RChain &w : chains.way)
++        {
++            if (w.count != key.count || w.epoch != ns.timingEpoch || w.scalar != key.scalar)
++                continue;
++            bool same = true;
++            for (uint32_t i = 0; i < key.count; ++i)
++                same &= w.blk[i] == key.blk[i] && w.id[i] == key.id[i];
++            if (same)
++            {
++                id = w.outId;
++                return w.out;
++            }
++        }
++    }
+     regionFlushFlags(n, f, r);
+     regionFlushHist(n, f, r, f.c);
+     vu.m_cycle = start;
+@@ -1373,6 +1477,11 @@
+     const uint8_t *cyc = blockTiming(vu, sl, id);
+     if (sl.memoable && start - p.start >= ns.maxLat && ns.arraysReadyBy <= start)
+         const_cast<VU1RInst &>(r).memo[edge] = VU1RMemo{p.cyc, cyc, p.id, id, ns.timingEpoch, scalar};
++    if (whole && sl.memoable)
++    {
++        key.out = cyc, key.outId = id, key.epoch = ns.timingEpoch;
++        chains.way[chains.next++ & 3u] = key;
++    }
+     return cyc;
+ }
+ 
+@@ -1413,6 +1522,8 @@
+     NS &ns = *vu.m_native;
+     static const bool opStatDiag = Detailed && vu1op::enabled(); // patch 65: dynamic opcode mix (bucket = the run's entry PC)
+     const bool opStatOn = opStatDiag && ns.opCats.size() == 2048u;
++    if (g_vu1EdgesPath) [[unlikely]]
++        vu1RecordEdge(static_cast<VU1Interpreter::StepContext *>(n.context)->vuCode, n.pc, static_cast<const NS::Slot *>(n.slot)->pairs, next);
+     // patch 65: the per-block entry/exit bookkeeping below, timed under patch 62's GOW_VU1_COST (1/16 sample, scaled)
+     static const bool chainCost = Detailed && std::getenv("GOW_VU1_COST") != nullptr;
+     const bool chainSample = chainCost && ((vu1cost::counters.chainCalls & (vu1cost::kChainSampleStride - 1u)) == 0u);
+@@ -1573,7 +1684,7 @@
+ 
+ bool VU1Interpreter::runNative(StepContext &context)
+ {
+-    if (m_unit != Unit::VU1 || context.vuData == nullptr || context.codeSize != PS2_VU1_CODE_SIZE)
++    if (context.vuData == nullptr || context.codeSize != PS2_VU1_CODE_SIZE) // VU0: run() passes its code in a 16 KB image
+         return false;
+     if (!m_native)
+         m_native = new NativeState();
+@@ -1595,11 +1706,12 @@
+         vu1op::current() = hotPc >> 3;
+     const uint64_t hotStart = hotDiag ? vu1cost::ticks() : 0u;
+ 
+-    const uint64_t generation = context.memory ? context.memory->getVU1CodeGeneration() : 0u;
+-    if (generation != ns.generation)
++    const uint64_t generation = !context.memory ? 0u : m_unit == Unit::VU1 ? context.memory->getVU1CodeGeneration() : context.memory->getVU0CodeGeneration();
++    if (generation != ns.generation || !ns.codeValid)
+     {
++        const uint64_t generations = generation - ns.generation;
+         ns.generation = generation;
+-        VU1NativeAccess::codeChanged(ns, context.vuCode);
++        VU1NativeAccess::codeChanged(ns, context.vuCode, m_unit == Unit::VU1 ? generations : ~0ull);
+     }
+     // gow-native-pc: blocks the background compiler finished since the last entry: set the slots up again
+     if (vu1jit::Compiler *jc = vu1jit::Compiler::get())
+@@ -1773,8 +1885,26 @@
+     if (armed)
+     {
+         const uint64_t costExit = costDiag ? vu1cost::ticks() : 0u;
+-        VU1NativeAccess::syncInflight(*this); // the exact engine continues: its readiness arrays become current
+-        VU1NativeAccess::exportFlags(*this);
++        // Ghost Rider: a VU0 program that ended starts the next one with clean arrays (execute), so nobody reads them
++        if (m_unit == Unit::VU0 && context.programEnded)
++        {
++            // and what is in flight ends as flushPipelines() would leave it: the values are written, the newest flags show
++            ns.histCount = 0u;
++            if (ns.flagsInRings)
++            {
++                ns.flagsInRings = false;
++                m_state.mac = VU1NativeAccess::ringAt(ns.macRing, ~0ull >> 1);
++                m_state.clip = VU1NativeAccess::ringAt(ns.clipRing, ~0ull >> 1);
++            }
++            m_fdiv.valid = false;
++            for (auto &entry : m_efu)
++                entry.valid = false;
++        }
++        else
++        {
++            VU1NativeAccess::syncInflight(*this); // the exact engine continues: its readiness arrays become current
++            VU1NativeAccess::exportFlags(*this);
++        }
+         ns.exitCycle = m_cycle;
+         if (costDiag) // patch 62
+             vu1cost::counters.exitTicks += vu1cost::ticks() - costExit;
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -18,6 +18,7 @@
+ #include <cstring>
+ #include <filesystem>
+ #include <limits>
++#include <memory>
+ #include <string>
+ #include <unordered_set>
+ #include <ps2_log.h>
+@@ -2231,6 +2232,51 @@
+     };
+     if (m_unit == Unit::VU1 && !m_native)
+         m_native = new NativeState();
++    // Ghost Rider: the game thread runs VU0 programs in native code too. The blocks are the same (the two units share the
++    // instruction set); the 4 KB of code go in a 16 KB image because everything here is sized for VU1.
++    static const bool nativeVu0 = [] { const char *v = std::getenv("GOW_VU0_NATIVE"); return !(v && v[0] == '0'); }();
++    static const bool verifyVu0 = std::getenv("GOW_VU0_VERIFY") != nullptr;
++    std::unique_ptr<VU1Interpreter> vu0Check; // GOW_VU0_VERIFY=1: one run in 16 also goes through the exact engine
++    std::vector<uint8_t> vu0CheckData;
++    bool vu0Done = false;
++    if (m_unit == Unit::VU0 && nativeVu0 && vuData && memory && codeSize == PS2_VU0_CODE_SIZE)
++    {
++        static uint8_t *image = nullptr; // one VU0, one thread
++        static uint64_t imageGeneration = ~0ull;
++        static unsigned vu0Runs = 0u;
++        if (!image)
++            image = new uint8_t[PS2_VU1_CODE_SIZE]();
++        if (const uint64_t generation = memory->getVU0CodeGeneration(); generation != imageGeneration)
++        {
++            std::memcpy(image, vuCode, PS2_VU0_CODE_SIZE);
++            imageGeneration = generation;
++        }
++        if (!m_native)
++            m_native = new NativeState();
++        if (m_native->enabled)
++        {
++            if (verifyVu0 && vu0Runs++ % 16u == 0u)
++            {
++                vu0Check = std::make_unique<VU1Interpreter>(*this);
++                vu0CheckData.assign(vuData, vuData + dataSize);
++                StepContext reference = context;
++                reference.vuData = vu0CheckData.data();
++                vu0Check->m_activeVuData = reference.vuData;
++                while (vu0Check->stepInterpreted(reference))
++                {
++                }
++                if (reference.programEnded)
++                    vu0Check->flushPipelines();
++                vu0Check->commitReadyFlags();
++            }
++            context.vuCode = image;
++            context.codeSize = PS2_VU1_CODE_SIZE;
++            runNativeLoop(context);
++        }
++        else
++            runExact(context);
++        vu0Done = true;
++    }
+     if (m_unit == Unit::VU1 && m_native && m_native->enabled && vuData && codeSize == PS2_VU1_CODE_SIZE)
+         VU1NativeAccess::recordReplay(*this, &context, maxCycles);
+     if (m_unit == Unit::VU1 && m_native && m_native->enabled && m_native->verifyLeft != 0u && vuData && codeSize == PS2_VU1_CODE_SIZE)
+@@ -2467,7 +2513,7 @@
+         if (!runNativeLoop(context))
+             runExact(context);
+     }
+-    else
++    else if (!vu0Done)
+         runExact(context);
+     if (vuStats)
+     {
+@@ -2505,6 +2551,48 @@
+     }
+     m_lastRunHitBudget = !programEnded && !m_stopRequested && m_cycle >= context.budgetEnd; // GOW-Port
+     commitReadyFlags(); // GOW-Port: el estado visible tras la ejecución
++    if (vu0Check)
++    {
++        static unsigned checked = 0u, wrong = 0u, shown = 0u;
++        const VU1State &a = m_state, &b = vu0Check->m_state;
++        const auto differ = [](float x, float y)
++        { return std::memcmp(&x, &y, 4) != 0 && !(std::fabs(x - y) <= 1e-5f * std::max(std::fabs(x), std::fabs(y))); };
++        std::string what;
++        for (int r = 0; r < 32; ++r)
++            for (int k = 0; k < 4; ++k)
++                if (differ(a.vf[r][k], b.vf[r][k]))
++                    what += " vf" + std::to_string(r) + "xyzw"[k];
++        for (int k = 0; k < 4; ++k)
++            if (differ(a.acc[k], b.acc[k]))
++                what += " acc", what += "xyzw"[k];
++        for (int r = 1; r < 16; ++r)
++            if (a.vi[r] != b.vi[r])
++                what += " vi" + std::to_string(r);
++        if (differ(a.q, b.q))
++            what += " q";
++        if (a.mac != b.mac)
++            what += " mac";
++        if (a.clip != b.clip)
++            what += " clip";
++        if (a.status != b.status)
++            what += " status";
++        for (uint32_t o = 0; o + 4u <= dataSize; o += 4u)
++        {
++            float x, y;
++            std::memcpy(&x, vuData + o, 4), std::memcpy(&y, vu0CheckData.data() + o, 4);
++            if (differ(x, y))
++            {
++                what += " data+" + std::to_string(o);
++                break;
++            }
++        }
++        wrong += !what.empty();
++        if (!what.empty() && shown++ < 20u)
++            std::fprintf(stderr, "[vu0-verify] start=%x differs:%s\n", runStartPc, what.c_str());
++        if (++checked % 2000u == 0u)
++            std::fprintf(stderr, "[vu0-verify] %u runs checked, %u differ; native runs %llu, missing blocks %llu\n", checked, wrong,
++                         static_cast<unsigned long long>(m_native->nativeRuns), static_cast<unsigned long long>(m_native->missBlocks));
++    }
+     m_state.cycles = m_cycle;
+     // GOW_VU1_STARTMAC=1 also counts the MAC flag a startPc 0 program ends with (A/B with PCSX2's interpreter)
+     static const bool endMacLog = std::getenv("GOW_VU1_STARTMAC") != nullptr;
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_tasks.inl b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_tasks.inl
+--- a/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_tasks.inl
++++ b/PS2Recomp/ps2xRuntime/src/lib/vu/ps2_vu1_tasks.inl
+@@ -163,7 +163,7 @@
+     if (shared) // everything set up once, as after a while in the game: first_us then shows what a swap costs
+         for (const auto &record : records) {
+             uint64_t ns = 0, blocks = 0;
+-            codeChanged(*sharedVu->m_native, record.code);
++            codeChanged(*sharedVu->m_native, record.code, ~0ull);
+             (void)taskDigest(*sharedVu, &record, exact, ns, blocks);
+         }
+     for (const auto &record : records) {
+@@ -171,7 +171,7 @@
+         std::unique_ptr<VU1Interpreter::NativeState> native;
+         if (!shared) native = std::make_unique<VU1Interpreter::NativeState>(), own.m_native = native.get();
+         VU1Interpreter &vu = shared ? *sharedVu : own;
+-        if (shared) codeChanged(*vu.m_native, record.code);
++        if (shared) codeChanged(*vu.m_native, record.code, ~0ull);
+         const auto expected = exact ? record.exactHash : record.nativeHash;
+         uint64_t ns = 0, blocks = 0, firstNs = 0;
+         std::vector<uint64_t> warm;
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/PS2Recomp/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -3,6 +3,7 @@
+ #include <string>
+ // Based on Blackline Interactive implementation
+ #include "runtime/ps2_memory.h"
++#include "runtime/ps2_vu1_native.h" // VU1CodeDirty
+ #include <cstring>
+ #include <vector>
+ #include <algorithm>
+@@ -652,6 +653,11 @@
+                     if (std::memcmp(m_vu1Code + destAddr, data + pos, copyBytes) != 0)
+                     {
+                         std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
++                        VU1CodeDirty &dirty = g_vu1CodeDirty;
++                        const bool none = dirty.hi == 0u;
++                        dirty.lo = none ? destAddr : std::min(dirty.lo, destAddr);
++                        dirty.hi = std::max(dirty.hi, destAddr + copyBytes);
++                        ++dirty.marks;
+                         markVU1CodeModified();
+                     }
+                 }
+diff --git a/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp b/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/PS2Recomp/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -3,6 +3,7 @@
+ #include "runtime/gs/gs_stage.h"
+ #include "runtime/gs/gs_display.h"
+ #include <chrono>
++#include <utility>
+ #include <map>
+ #include <string>
+ #include "runtime/ps2_address.h"
+@@ -42,9 +43,94 @@
+             return;
+         buffer.clear(); // keeps the capacity
+         std::lock_guard<std::mutex> lock(g_dmaBufferMutex);
+-        if (g_dmaBuffers.size() < 4u)
++        // Ghost Rider: a frame sends tens of small lists, which wait for the VU1 together; with four kept, each of the others
++        // grew a new buffer from nothing. At most 24 MB stay here.
++        static constexpr size_t kMaxBuffers = 96u, kMaxBytes = 24u << 20;
++        static size_t kept = 0u;
++        kept = 0u;
++        for (const auto &b : g_dmaBuffers)
++            kept += b.capacity();
++        if (g_dmaBuffers.size() < 4u || (g_dmaBuffers.size() < kMaxBuffers && kept + buffer.capacity() <= kMaxBytes))
+             g_dmaBuffers.push_back(std::move(buffer));
+     }
++
++    // Ghost Rider: countPath2Finish while the list is gathered, so each piece is read while it is still in the L1. Same walk;
++    // `pos` is the next VIF code, and one whose data is not all there yet waits for the next call. ~0: not counted here.
++    struct FinishScan
++    {
++        uint32_t pos = 0u, found = 0u, cycle = 0u;
++        void walk(const uint8_t *data, uint32_t size, bool last, uint32_t &directLeft);
++    };
++    uint32_t g_gatheredFinish = ~0u; // EE thread: sendDmaChain to deliverDma
++
++    void FinishScan::walk(const uint8_t *data, uint32_t size, bool last, uint32_t &directLeft)
++    {
++        static constexpr uint8_t kVectorBytes[16] = {4, 2, 1, 2, 8, 4, 2, 4, 12, 6, 3, 6, 16, 8, 4, 2};
++        while (pos + 4u <= size)
++        {
++            uint32_t cmd;
++            std::memcpy(&cmd, data + pos, 4);
++            const uint32_t at = pos + 4u;
++            const uint32_t opcode = (cmd >> 24) & 0x7Fu, imm = cmd & 0xFFFFu, num = (cmd >> 16) & 0xFFu;
++            uint32_t next = at;
++            if ((opcode & 0x60u) == 0x60u)
++            {
++                const uint32_t writes = num == 0u ? 256u : num;
++                uint32_t cl = cycle & 0xFFu, wl = (cycle >> 8) & 0xFFu;
++                cl = cl ? cl : 1u;
++                wl = wl ? wl : 1u;
++                const uint32_t sources = cl < wl ? (writes / wl) * cl + std::min(writes % wl, cl) : writes;
++                next = at + ((sources * kVectorBytes[opcode & 15u] + 3u) & ~3u);
++            }
++            else if (opcode == 0x50u || opcode == 0x51u)
++            {
++                const uint32_t bytes = (imm == 0u ? 65536u : imm) * 16u;
++                if (bytes > size - at)
++                {
++                    if (last)
++                        directLeft = bytes - (size - at), pos = size;
++                    return;
++                }
++                next = at + bytes;
++                for (uint32_t q = at; q + 16u <= next;)
++                {
++                    uint64_t tag, regs;
++                    std::memcpy(&tag, data + q, 8);
++                    std::memcpy(&regs, data + q + 8, 8);
++                    q += 16u;
++                    const uint32_t nloop = static_cast<uint32_t>(tag & 0x7FFFu);
++                    const uint32_t flg = static_cast<uint32_t>((tag >> 58) & 3u);
++                    const uint32_t nreg = static_cast<uint32_t>(tag >> 60) == 0u ? 16u : static_cast<uint32_t>(tag >> 60);
++                    const uint64_t used = nreg == 16u ? regs : regs | (~0ull << (4u * nreg));
++                    const uint64_t ad = used ^ 0xEEEEEEEEEEEEEEEEull;
++                    if (flg == 0u && !((ad - 0x1111111111111111ull) & ~ad & 0x8888888888888888ull))
++                        q += nloop * nreg * 16u;
++                    else if (flg == 0u)
++                    {
++                        for (uint32_t l = 0; l < nloop && q + 16u <= next; ++l)
++                            for (uint32_t r = 0; r < nreg && q + 16u <= next; ++r, q += 16u)
++                                if (((regs >> (4u * r)) & 0xFu) == 0xEu && data[q + 8] == 0x61u)
++                                    ++found;
++                    }
++                    else if (flg == 1u)
++                        q += ((nloop * nreg + 1u) / 2u) * 16u;
++                    else
++                        q += nloop * 16u;
++                }
++            }
++            else if (opcode == 0x20u)
++                next = at + 4u;
++            else if (opcode == 0x30u || opcode == 0x31u)
++                next = at + 16u;
++            else if (opcode == 0x4Au)
++                next = at + (num == 0u ? 256u : num) * 8u;
++            if (next > size && !last)
++                return;
++            if (opcode == 0x01u)
++                cycle = imm;
++            pos = next;
++        }
++    }
+ }
+ 
+ namespace
+@@ -1912,6 +1998,11 @@
+ // the RAM wrap of the former transfer loops.
+ void PS2Memory::appendGuestBytes(uint32_t address, uint32_t bytes, std::vector<uint8_t> &out)
+ {
++    if (address < PS2_RAM_SIZE && bytes <= PS2_RAM_SIZE - address && !isScratchpad(address)) // Ghost Rider: nearly all of them
++    {
++        out.insert(out.end(), m_rdram + address, m_rdram + address + bytes);
++        return;
++    }
+     const bool scratch = isScratchpad(address);
+     uint32_t offset = 0u;
+     try
+@@ -1957,6 +2048,12 @@
+     uint32_t returnStack[2] = {};
+     uint32_t depth = 0u;
+     std::vector<uint8_t> bytes = takeDmaBuffer();
++    const bool scanning = m_gsWorkerEnabled && m_gsEarlyFinish && path == DmaPath::Vif1;
++    const uint32_t carried = m_finishScanDirectLeft;
++    FinishScan scan;
++    scan.pos = carried, scan.cycle = m_finishScanCycle;
++    uint32_t scanAt = 8192u;
++    static const bool tagDiag = std::getenv("GOW_DMA_BIGTAGS") || std::getenv("GOW_DMA_BLOCKDUMP");
+     int tags = 0;
+     for (; tags < kMaxTags; ++tags)
+     {
+@@ -2011,6 +2108,7 @@
+         default: end = true; break;                                 // end
+         }
+ 
++        if (tagDiag) [[unlikely]]
+         {
+             static const double bigFrom = std::getenv("GOW_DMA_BIGTAGS") ? std::atof(std::getenv("GOW_DMA_BIGTAGS")) : -1.0;
+             static const auto bigT0 = std::chrono::steady_clock::now();
+@@ -2019,6 +2117,7 @@
+             if (bigTags && path != DmaPath::Gif && qwc >= 200u && ++bigCount <= 400u)
+                 std::fprintf(stderr, "[dma-big] path=%u id=%u data=%08x qwc=%u\n", static_cast<unsigned>(path), id, data, qwc);
+         }
++        if (tagDiag) [[unlikely]]
+         {
+             // GOW_DMA_BLOCKDUMP=<file>:<from s>:<len s>: append [u32 addr][u32 qwc][data] of every VIF chain block.
+             static const char *spec = std::getenv("GOW_DMA_BLOCKDUMP");
+@@ -2042,9 +2141,33 @@
+             bytes.insert(bytes.end(), base + offset + 8u, base + offset + 16u);
+         if (qwc != 0u)
+             appendGuestBytes(data, qwc * 16u, bytes);
++        if (scanning && bytes.size() >= scanAt)
++        {
++            scan.walk(bytes.data(), static_cast<uint32_t>(bytes.size()), false, m_finishScanDirectLeft);
++            scanAt = static_cast<uint32_t>(bytes.size()) + 8192u;
++        }
+         if (end || irq)
+             break;
+     }
++    g_gatheredFinish = ~0u;
++    if (scanning && !bytes.empty())
++    {
++        const uint32_t size = static_cast<uint32_t>(bytes.size());
++        static const bool check = std::getenv("GOW_FINISH_CHECK") != nullptr;
++        uint32_t cycle = m_finishScanCycle, left = carried;
++        const uint32_t expected = check ? countPath2Finish(bytes.data(), size, cycle, left) : 0u;
++        m_finishScanDirectLeft = carried > size ? carried - size : 0u;
++        scan.walk(bytes.data(), size, true, m_finishScanDirectLeft);
++        m_finishScanCycle = scan.cycle;
++        g_gatheredFinish = scan.found;
++        if (check)
++        {
++            static unsigned lists = 0u, bad = 0u;
++            bad += expected != scan.found || cycle != scan.cycle || left != m_finishScanDirectLeft;
++            if (++lists % 5000u == 0u)
++                std::fprintf(stderr, "[finish-check] %u lists, %u differ\n", lists, bad);
++        }
++    }
+     if (tags >= kMaxTags)
+         std::fprintf(stderr, "[dma] chain on path %u stopped after %d tags at 0x%08x\n", static_cast<unsigned>(path), tags,
+                      tagAddress);
+@@ -2075,7 +2198,8 @@
+         GsWorkerJob job;
+         job.fbrst = m_fbrstProvider ? m_fbrstProvider() : 0u;
+         if (m_gsEarlyFinish && path == DmaPath::Vif1)
+-            job.earlyFinish = countPath2Finish(bytes.data(), size, m_finishScanCycle, m_finishScanDirectLeft);
++            job.earlyFinish = g_gatheredFinish != ~0u ? std::exchange(g_gatheredFinish, ~0u)
++                                                      : countPath2Finish(bytes.data(), size, m_finishScanCycle, m_finishScanDirectLeft);
+         job.items.push_back(GsWorkerItem{path == DmaPath::Vif1, false, std::move(bytes)});
+         gsWorkerTrace("kick", size);
+         bool raiseNow = false;
+@@ -2485,7 +2609,7 @@
+         }
+         end = std::min(end, data.size());
+         if (end > begin && m_gifArbiter)
+-            m_gifArbiter->submit(GifPathId::Path3, data.data() + begin, static_cast<uint32_t>(end - begin), false);
++            m_gifArbiter->submitAndDrain(GifPathId::Path3, data.data() + begin, static_cast<uint32_t>(end - begin), false); // in place
+         else if (end > begin && m_gifPacketCallback)
+             m_gifPacketCallback(data.data() + begin, static_cast<uint32_t>(end - begin));
+         if (data.size() - end >= 16u)
+@@ -2584,7 +2708,7 @@
+     {
+         if (m_path3Masked)
+         {
+-            m_path3MaskedFifo.emplace_back(data.begin(), data.end()); // the FIFO keeps its own copy
++            m_path3MaskedFifo.emplace_back(std::move(data)); // Switch port: the buffer itself, was a copy
+             return;
+         }
+         flushMaskedPath3Packets(false);
